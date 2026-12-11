@@ -6,13 +6,13 @@ from importlib.resources import files
 ARCHES = ["amd64", "arm64"]
 
 CMAKE_BUILD_ARGS = (
-    '"-DBUILD_TESTS=OFF -DBUILD_GUI=OFF -DBUILD_BENCH=OFF'
-    ' -DBUILD_UTIL=ON -DBUILD_FUZZ_BINARY=OFF -DWITH_ZMQ=ON"'
+    "-DBUILD_TESTS=OFF -DBUILD_GUI=OFF -DBUILD_BENCH=OFF"
+    " -DBUILD_UTIL=ON -DBUILD_FUZZ_BINARY=OFF -DWITH_ZMQ=ON"
 )
 AUTOTOOLS_BUILD_ARGS = (
-    '"--disable-tests --without-gui --disable-bench'
+    "--disable-tests --without-gui --disable-bench"
     " --disable-fuzz-binary --enable-suppress-external-warnings"
-    ' --with-incompatible-bdb"'
+    " --with-incompatible-bdb"
 )
 
 dockerfile_cmake = files("resources.images.bitcoin").joinpath("Dockerfile.cmake")
@@ -62,9 +62,9 @@ def detect_build_system(repo: str, commit_sha: str) -> str:
         raise RuntimeError(f"Could not reach GitHub to detect build system: {e}") from e
 
 
-def run_command(command):
+def _run_docker(args: list[str]) -> bool:
     try:
-        subprocess.run(command, shell=True, check=True)
+        subprocess.run(args, check=True)
         return True
     except subprocess.CalledProcessError:
         return False
@@ -93,13 +93,9 @@ def build_image(
         dockerfile_path = dockerfile_autotools
         default_build_args = AUTOTOOLS_BUILD_ARGS
 
-    build_args = default_build_args if not build_args else f'"{build_args}"'
+    build_args = build_args or default_build_args
 
-    build_arches = []
-    if not arches:
-        build_arches = ARCHES
-    else:
-        build_arches.extend(arches.split(","))
+    build_arches = ARCHES if not arches else [a.strip() for a in arches.split(",") if a.strip()]
 
     print(f"{repo=:}")
     print(f"{commit_sha=:}")
@@ -109,41 +105,48 @@ def build_image(
     print(f"Using Dockerfile: {dockerfile_path}")
 
     builder_name = "bitcoind-builder"
-    create_builder_cmd = f"docker buildx create --name {builder_name} --use"
-    use_builder_cmd = f"docker buildx use --builder {builder_name}"
-    cleanup_builder_cmd = f"docker buildx rm {builder_name}"
+    create_builder_cmd = ["docker", "buildx", "create", "--name", builder_name, "--use"]
+    use_builder_cmd = ["docker", "buildx", "use", "--builder", builder_name]
+    cleanup_builder_cmd = ["docker", "buildx", "rm", builder_name]
 
-    if not run_command(create_builder_cmd) and not run_command(use_builder_cmd):
+    if not _run_docker(create_builder_cmd) and not _run_docker(use_builder_cmd):
         print(f"Could not create or use builder {builder_name} and create new builder")
         return False
 
-    tag_list = tags.split(",")
-    tag_args = " ".join([f"--tag {tag.strip()}" for tag in tag_list])
+    tag_args = [arg for tag in tags.split(",") for arg in ("--tag", tag.strip())]
     print(f"{tag_args=}")
 
-    platforms = ",".join([f"linux/{arch}" for arch in build_arches])
+    platforms = ",".join(f"linux/{arch}" for arch in build_arches)
 
-    build_command = (
-        f"docker buildx build"
-        f" --platform {platforms}"
-        f" --build-arg REPO={repo}"
-        f" --build-arg COMMIT_SHA={commit_sha}"
-        f" --build-arg BUILD_ARGS={build_args}"
-        f" --build-arg NO_PATCHES={'true' if no_patches else 'false'}"
-        f" {tag_args}"
-        f" --file {dockerfile_path}"
-        f" {dockerfile_path.parent}"
-        f" --{action}"
-    )
+    build_command = [
+        "docker",
+        "buildx",
+        "build",
+        "--platform",
+        platforms,
+        "--build-arg",
+        f"REPO={repo}",
+        "--build-arg",
+        f"COMMIT_SHA={commit_sha}",
+        "--build-arg",
+        f"BUILD_ARGS={build_args}",
+        "--build-arg",
+        f"NO_PATCHES={'true' if no_patches else 'false'}",
+        *tag_args,
+        "--file",
+        str(dockerfile_path),
+        str(dockerfile_path.parent),
+        f"--{action}",
+    ]
     print(f"Using {build_command=}")
 
     res = False
     try:
-        res = run_command(build_command)
+        res = _run_docker(build_command)
     except Exception as e:
         print(f"Error:\n{e}")
     finally:
-        if not run_command(cleanup_builder_cmd):
+        if not _run_docker(cleanup_builder_cmd):
             print("Warning: Failed to remove the buildx builder.")
         else:
             print("Buildx builder removed successfully.")

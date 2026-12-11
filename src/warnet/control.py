@@ -113,10 +113,11 @@ def stop_scenario(scenario_name):
         console.print(f"[bold red]Failed to stop scenario: {scenario_name}[/bold red]")
 
     # Then uninstall via helm (non-blocking)
-    command = f"helm uninstall {scenario_name} --namespace {namespace} --wait=false"
-
-    # Run the helm uninstall command in the background
-    subprocess.Popen(command, shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.Popen(
+        ["helm", "uninstall", scenario_name, "--namespace", namespace, "--wait=false"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     console.print(
         f"[bold yellow]Initiated helm uninstall for release: {scenario_name}[/bold yellow]"
     )
@@ -171,17 +172,18 @@ def down():
         return
 
     def uninstall_release(namespace, release_name):
-        cmd = f"helm uninstall {release_name} --namespace {namespace} --wait"
+        cmd = ["helm", "uninstall", release_name, "--namespace", namespace, "--wait"]
         print(f"Initiating uninstall of {release_name} in namespace {namespace}")
-        return subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        return subprocess.run(cmd, capture_output=True, text=True)
 
     namespaces = get_namespaces()
     release_list: list[dict[str, str]] = []
     pvc_list: list[dict[str, str]] = []
     for v1namespace in namespaces:
         namespace = v1namespace.metadata.name
-        command = f"helm list --namespace {namespace} -o json --max {HELM_LIST_MAX}"
-        result = run_command(command)
+        result = run_command(
+            ["helm", "list", "--namespace", namespace, "-o", "json", "--max", str(HELM_LIST_MAX)]
+        )
         if result:
             releases = json.loads(result)
             for release in releases:

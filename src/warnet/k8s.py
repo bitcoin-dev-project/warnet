@@ -227,11 +227,9 @@ def snapshot_bitcoin_datadir(
                 print(f"Error: {resp.read_stderr()}")
         resp.close()
         local_file_path = Path(local_path) / f"{pod_name}_bitcoin_data.tar.gz"
-        copy_command = (
-            f"kubectl cp {namespace}/{pod_name}:/tmp/bitcoin_data.tar.gz {local_file_path}"
+        stream_command(
+            ["kubectl", "cp", f"{namespace}/{pod_name}:/tmp/bitcoin_data.tar.gz", local_file_path]
         )
-        if not stream_command(copy_command):
-            raise Exception("Failed to copy tar file from pod to local machine")
 
         print(f"Bitcoin data exported successfully to {local_file_path}")
         cleanup_command = ["rm", "/tmp/bitcoin_data.tar.gz"]
@@ -449,8 +447,9 @@ def write_file_to_container(
 
 
 def get_kubeconfig_value(jsonpath):
-    command = f"kubectl config view --minify --raw -o jsonpath={jsonpath}"
-    return run_command(command)
+    return run_command(
+        ["kubectl", "config", "view", "--minify", "--raw", "-o", f"jsonpath={jsonpath}"]
+    )
 
 
 def get_cluster_of_current_context(kubeconfig_data: dict) -> dict:
@@ -543,10 +542,17 @@ def get_token_for_service_acount(sa, duration):
     # # and enforces a 1-hour max expiration. `kubectl create token` uses a
     # # different control-plane path that preserves the default API audience and allows longer durations.
     # # `sclient.create_namespaced_service_account_token()` will NOT work :-(
-    command = (
-        f"kubectl create token {sa.metadata.name} -n {sa.metadata.namespace} --duration={duration}s"
+    return run_command(
+        [
+            "kubectl",
+            "create",
+            "token",
+            sa.metadata.name,
+            "-n",
+            sa.metadata.namespace,
+            f"--duration={duration}s",
+        ]
     )
-    return run_command(command)
 
 
 def can_delete_pods(namespace: Optional[str] = None) -> bool:

@@ -1,7 +1,6 @@
 import json
 import os
 import re
-import shlex
 import sys
 from datetime import datetime
 from io import BytesIO
@@ -17,7 +16,7 @@ from urllib3.exceptions import MaxRetryError
 
 from .constants import BITCOINCORE_CONTAINER
 from .k8s import get_default_namespace_or, get_mission, pod_log
-from .process import run_command
+from .process import run_command, run_command_bytes
 
 
 @click.group(name="bitcoin")
@@ -42,36 +41,32 @@ def rpc(tank: str, method: str, params: list[str], namespace: Optional[str]):
     print(result)
 
 
-def _rpc(tank: str, method: str, params: list[str], namespace: Optional[str] = None):
+def _rpc(tank: str, method: str, params: list[str] | str, namespace: Optional[str] = None):
     namespace = get_default_namespace_or(namespace)
-
+    cmd = [
+        "kubectl",
+        "-n",
+        namespace,
+        "exec",
+        tank,
+        "--container",
+        BITCOINCORE_CONTAINER,
+        "--",
+        "bitcoin-cli",
+        method,
+    ]
     if params:
-        # First, try to join all parameters into a single string.
-        full_param_str = " ".join(params)
-
-        try:
-            # Heuristic: if the string looks like a JSON object/array, try to parse it.
-            # This handles the `signet_test` case where one large JSON argument was split
-            # by the shell into multiple params.
-            if full_param_str.strip().startswith(("[", "{")):
+        param_list = [params] if isinstance(params, str) else list(params)
+        full_param_str = " ".join(param_list)
+        if full_param_str.strip().startswith(("[", "{")):
+            try:
                 json.loads(full_param_str)
-                # SUCCESS: The params form a single, valid JSON object.
-                # Quote the entire reconstructed string as one argument.
-                param_str = shlex.quote(full_param_str)
-            else:
-                # It's not a JSON object, so it must be multiple distinct arguments.
-                # Raise an error to fall through to the individual quoting logic.
-                raise ValueError
-        except (json.JSONDecodeError, ValueError):
-            # FAILURE: The params are not one single JSON object.
-            # This handles the `rpc_test` case with mixed arguments.
-            # Quote each parameter individually to preserve them as separate arguments.
-            param_str = " ".join(shlex.quote(p) for p in params)
-
-        cmd = f"kubectl -n {namespace} exec {tank} --container {BITCOINCORE_CONTAINER} -- bitcoin-cli {method} {param_str}"
-    else:
-        # Handle commands with no parameters
-        cmd = f"kubectl -n {namespace} exec {tank} --container {BITCOINCORE_CONTAINER} -- bitcoin-cli {method}"
+                # Reconstruct a single JSON argument split across argv tokens
+                cmd.append(full_param_str)
+            except json.JSONDecodeError:
+                cmd.extend(param_list)
+        else:
+            cmd.extend(param_list)
 
     return run_command(cmd)
 
@@ -286,9 +281,9 @@ def get_messages(tank_a: str, tank_b: str, chain: str, namespace_a: str, namespa
     identifiers = [ip for ip in [tank_b_ip, tank_b_service_ip] if ip] or [tank_b]
 
     # List directories in the message capture folder
-    cmd = f"kubectl exec {tank_a} --namespace {namespace_a} -- ls {base_dir}"
-
-    dirs = run_command(cmd).splitlines()
+    dirs = run_command(
+        ["kubectl", "exec", tank_a, "--namespace", namespace_a, "--", "ls", base_dir]
+    ).splitlines()
 
     messages = []
 
@@ -297,16 +292,25 @@ def get_messages(tank_a: str, tank_b: str, chain: str, namespace_a: str, namespa
             for file, outbound in [["msgs_recv.dat", False], ["msgs_sent.dat", True]]:
                 file_path = f"{base_dir}/{dir_name}/{file}"
                 # Fetch the file contents from the container
-                cmd = f"kubectl exec {tank_a} --namespace {namespace_a} -- cat {file_path}"
-                import subprocess
-
-                blob = subprocess.run(
-                    cmd, shell=True, capture_output=True, executable="bash"
-                ).stdout
+                try:
+                    blob = run_command_bytes(
+                        [
+                            "kubectl",
+                            "exec",
+                            tank_a,
+                            "--namespace",
+                            namespace_a,
+                            "--",
+                            "cat",
+                            file_path,
+                        ]
+                    )
+                except Exception:
+                    blob = b""
 
                 # Parse the blob
-                json = parse_raw_messages(blob, outbound)
-                messages = messages + json
+                parsed = parse_raw_messages(blob, outbound)
+                messages.extend(parsed)
 
     messages.sort(key=lambda x: x["time"])
     return messages
