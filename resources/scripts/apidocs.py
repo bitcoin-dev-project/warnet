@@ -5,13 +5,23 @@ import re
 from pathlib import Path
 
 from click import Context
-from tabulate import tabulate
 
 from warnet.main import cli
 
 file_path = Path(os.path.dirname(os.path.abspath(__file__))) / ".." / ".." / "docs" / "warnet.md"
 
 doc = ""
+
+
+def _markdown_table(headers: list[str], rows: list[list[object]]) -> str:
+    str_rows = [[str(cell) for cell in row] for row in rows]
+    widths = [max(len(h), *(len(r[i]) for r in str_rows)) for i, h in enumerate(headers)]
+
+    def fmt_row(cells: list[str]) -> str:
+        return "| " + " | ".join(cell.ljust(w) for cell, w in zip(cells, widths)) + " |"
+
+    sep = "|" + "|".join("-" * (w + 2) for w in widths) + "|"
+    return "\n".join([fmt_row(headers), sep, *(fmt_row(row) for row in str_rows)])
 
 
 def print_cmd(cmd, super=""):
@@ -31,7 +41,7 @@ def print_cmd(cmd, super=""):
             for p in cmd["params"]
             if p["name"] != "help" and p["name"] != "unknown_args"
         ]
-        doc += tabulate(data, headers=headers, tablefmt="github")
+        doc += _markdown_table(headers, data)
     doc += "\n\n"
 
 

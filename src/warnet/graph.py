@@ -206,7 +206,6 @@ def inquirer_create_network(project_path: Path):
         if not tank_details_prompt:
             click.secho("Setup cancelled by user.", fg="yellow")
             return False
-            break
         if tank_details_prompt["version"] == "other":
             custom_version_prompt = inquirer.prompt(
                 [
@@ -305,6 +304,8 @@ def create():
             )
             return False
         custom_network_path = inquirer_create_network(project_path)
+        if not custom_network_path:
+            return False
         click.secho("\nNew network created successfully!", fg="green", bold=True)
         click.echo("\nRun the following command to deploy this network:")
         click.echo(f"warnet deploy {custom_network_path}")

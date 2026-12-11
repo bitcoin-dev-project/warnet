@@ -301,20 +301,6 @@ def down():
     console.print("[bold green]Warnet teardown process completed.[/bold green]")
 
 
-def get_active_network(namespace):
-    """Get the name of the active network (Helm release) in the given namespace"""
-    cmd = f"helm list --namespace {namespace} --output json --max {HELM_LIST_MAX}"
-    result = run_command(cmd)
-    if result:
-        import json
-
-        releases = json.loads(result)
-        if releases:
-            # Assuming the first release is the active network
-            return releases[0]["name"]
-    return None
-
-
 @click.command(context_settings={"ignore_unknown_options": True})
 @click.argument("scenario_file", type=click.Path(exists=True, file_okay=True, dir_okay=False))
 @click.option(
@@ -470,8 +456,8 @@ def _run(
 @click.command()
 @click.argument("pod_name", type=str, default="")
 @click.option("--follow", "-f", is_flag=True, default=False, help="Follow logs")
-@click.option("--namespace", type=str, default="default", show_default=True)
-def logs(pod_name: str, follow: bool, namespace: str):
+@click.option("--namespace", type=str, default=None, show_default=True)
+def logs(pod_name: str, follow: bool, namespace: Optional[str]):
     """Show the logs of a pod.
 
     If pod_name is omitted, an interactive menu lists all available commander

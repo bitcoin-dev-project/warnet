@@ -19,7 +19,6 @@ from kubernetes.client.models import (
     V1PodList,
 )
 from kubernetes.client.rest import ApiException
-from kubernetes.dynamic import DynamicClient
 from kubernetes.stream import stream
 
 from .constants import (
@@ -40,11 +39,6 @@ class K8sError(Exception):
 def get_static_client() -> CoreV1Api:
     config.load_kube_config(config_file=KUBECONFIG)
     return client.CoreV1Api()
-
-
-def get_dynamic_client() -> DynamicClient:
-    config.load_kube_config(config_file=KUBECONFIG)
-    return DynamicClient(client.ApiClient())
 
 
 def get_pods() -> list[V1Pod]:
@@ -91,78 +85,11 @@ def get_pod_exit_status(pod_name, namespace: Optional[str] = None):
         return None
 
 
-def get_channels(namespace: Optional[str] = None) -> any:
-    namespace = get_default_namespace_or(namespace)
-    sclient = get_static_client()
-    config_maps = sclient.list_namespaced_config_map(
-        namespace=namespace, label_selector="channels=true"
-    )
-    channels = []
-    for cm in config_maps.items:
-        channel_jsons = json.loads(cm.data["channels"])
-        for channel_json in channel_jsons:
-            channel_json["source"] = cm.data["source"]
-            channels.append(channel_json)
-    return channels
-
-
 def get_persistent_volume_claims(namespace: Optional[str] = None) -> any:
     namespace = get_default_namespace_or(namespace)
     sclient = get_static_client()
     pvcs = sclient.list_namespaced_persistent_volume_claim(namespace=namespace)
     return pvcs.items
-
-
-def create_kubernetes_object(
-    kind: str, metadata: dict[str, any], spec: dict[str, any] = None
-) -> dict[str, any]:
-    metadata["namespace"] = get_default_namespace()
-    obj = {
-        "apiVersion": "v1",
-        "kind": kind,
-        "metadata": metadata,
-    }
-    if spec is not None:
-        obj["spec"] = spec
-    return obj
-
-
-def set_kubectl_context(namespace: str) -> bool:
-    """
-    Set the default kubectl context to the specified namespace.
-    """
-    command = f"kubectl config set-context --current --namespace={namespace}"
-    result = stream_command(command)
-    if result:
-        print(f"Kubectl context set to namespace: {namespace}")
-    else:
-        print(f"Failed to set kubectl context to namespace: {namespace}")
-    return result
-
-
-def apply_kubernetes_yaml(yaml_file: str) -> bool:
-    command = f"kubectl apply -f {yaml_file}"
-    return stream_command(command)
-
-
-def apply_kubernetes_yaml_obj(yaml_obj: str) -> None:
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
-        yaml.dump(yaml_obj, temp_file)
-        temp_file_path = temp_file.name
-
-    try:
-        apply_kubernetes_yaml(temp_file_path)
-    finally:
-        Path(temp_file_path).unlink()
-
-
-def delete_namespace(namespace: str) -> bool:
-    sclient = get_static_client()
-    sclient.sclient.delete_namespace(
-        name=namespace,
-        body=V1DeleteOptions,
-    )
-    print(f"Deleted namespace {namespace}")
 
 
 def delete_pod(pod_name: str, namespace: Optional[str] = None):
@@ -200,7 +127,7 @@ def get_default_namespace() -> str:
         kubectl_namespace = run_command(command)
     except Exception as e:
         print(e)
-        if str(e).find("command not found"):
+        if "command not found" in str(e):
             print(
                 "It looks like kubectl is not installed. Please install it to continue: "
                 "https://kubernetes.io/docs/tasks/tools/"
@@ -232,10 +159,11 @@ def snapshot_bitcoin_datadir(
         # wallets.
         #
         # TODO: never snapshot bitcoin.conf, as this is managed by the helm config
+        datadir = "/root/.bitcoin" if chain == "main" else f"/root/.bitcoin/{chain}"
         if filters:
             find_command = [
                 "find",
-                f"/root/.bitcoin/{chain}",
+                datadir,
                 "(",
                 "-type",
                 "f",
@@ -252,7 +180,7 @@ def snapshot_bitcoin_datadir(
             find_command.append(")")
         else:
             # If no filters, get everything in the Bitcoin directory (TODO: exclude bitcoin.conf)
-            find_command = ["find", f"/root/.bitcoin/{chain}"]
+            find_command = ["find", datadir]
 
         resp = stream(
             sclient.connect_get_namespaced_pod_exec,
@@ -278,10 +206,8 @@ def snapshot_bitcoin_datadir(
         if not file_list:
             print("No matching files or directories found.")
             return
-        tar_command = ["tar", "-czf", "/tmp/bitcoin_data.tar.gz", "-C", f"/root/.bitcoin/{chain}"]
-        tar_command.extend(
-            [os.path.relpath(f, f"/root/.bitcoin/{chain}") for f in file_list if f.strip()]
-        )
+        tar_command = ["tar", "-czf", "/tmp/bitcoin_data.tar.gz", "-C", datadir]
+        tar_command.extend([os.path.relpath(f, datadir) for f in file_list if f.strip()])
         resp = stream(
             sclient.connect_get_namespaced_pod_exec,
             pod_name,
@@ -321,7 +247,12 @@ def snapshot_bitcoin_datadir(
         )
 
         print("To untar and repopulate the directory, use the following command:")
-        print(f"tar -xzf {local_file_path} -C /path/to/destination/.bitcoin/{chain}")
+        target_hint = (
+            "/path/to/destination/.bitcoin"
+            if chain == "main"
+            else f"/path/to/destination/.bitcoin/{chain}"
+        )
+        print(f"tar -xzf {local_file_path} -C {target_hint}")
 
     except Exception as e:
         print(f"An error occurred: {str(e)}")
@@ -664,12 +595,15 @@ def open_kubeconfig(kubeconfig_path: str) -> dict:
 
 def write_kubeconfig(kube_config: dict, kubeconfig_path: str) -> None:
     dir_name = os.path.dirname(kubeconfig_path)
+    temp_file_path = None
     try:
         with tempfile.NamedTemporaryFile("w", dir=dir_name, delete=False) as temp_file:
+            temp_file_path = temp_file.name
             yaml.safe_dump(kube_config, temp_file)
-        os.replace(temp_file.name, kubeconfig_path)
+        os.replace(temp_file_path, kubeconfig_path)
     except Exception as e:
-        os.remove(temp_file.name)
+        if temp_file_path and os.path.exists(temp_file_path):
+            os.remove(temp_file_path)
         raise K8sError(f"Error writing kubeconfig: {kubeconfig_path}") from e
 
 
@@ -700,6 +634,7 @@ def download(
         stdout=True,
         tty=False,
         _preload_content=False,
+        binary=True,
     )
 
     tar_file = target_folder.with_suffix(".tar")
@@ -707,9 +642,11 @@ def download(
         while resp.is_open():
             resp.update(timeout=1)
             if resp.peek_stdout():
-                f.write(resp.read_stdout().encode("utf-8"))
+                chunk = resp.read_stdout()
+                f.write(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
             if resp.peek_stderr():
-                print(resp.read_stderr())
+                err = resp.read_stderr()
+                print(err.decode("utf-8", errors="replace") if isinstance(err, bytes) else err)
         resp.close()
 
     with tarfile.open(tar_file, "r") as tar:

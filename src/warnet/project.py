@@ -6,6 +6,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
@@ -13,7 +15,6 @@ from typing import Callable, Optional
 
 import click
 import inquirer
-import requests
 
 from .constants import (
     HELM_BINARY_NAME,
@@ -452,13 +453,11 @@ def is_in_virtualenv() -> bool:
 
 def download_file(url, destination):
     click.secho(f"    Downloading {url}", fg="blue")
-    response = requests.get(url, stream=True)
-    if response.status_code == 200:
-        with open(destination, "wb") as f:
-            for chunk in response.iter_content(1024):
-                f.write(chunk)
-    else:
-        raise Exception(f"Failed to download {url} (status code {response.status_code})")
+    try:
+        with urllib.request.urlopen(url) as response, open(destination, "wb") as f:
+            shutil.copyfileobj(response, f)
+    except urllib.error.HTTPError as e:
+        raise Exception(f"Failed to download {url} (status code {e.code})") from e
 
 
 def query_arch_from_uname(arch: str) -> Optional[str]:
@@ -626,5 +625,5 @@ def install_kubectl_rootlessly_to_venv():
             )
 
     except Exception as e:
-        click.secho(f"Error: {e}\nCould not install helm.", fg="yellow")
+        click.secho(f"Error: {e}\nCould not install kubectl.", fg="yellow")
         sys.exit(1)
