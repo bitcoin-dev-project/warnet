@@ -1,10 +1,10 @@
-import functools
 import json
 import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
-from multiprocessing import Process
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -19,7 +19,7 @@ from .constants import (
     FORK_OBSERVER_CHART,
     FORK_OBSERVER_RPC_PASSWORD,
     FORK_OBSERVER_RPC_USER,
-    HELM_COMMAND,
+    HELM_UPGRADE_INSTALL,
     INGRESS_HELM_COMMANDS,
     LOGGING_CRD_COMMANDS,
     LOGGING_HELM_COMMANDS,
@@ -58,6 +58,57 @@ DEFAULT_DEPLOY_JOBS = 16
 interrupted = threading.Event()
 
 
+@dataclass(frozen=True)
+class NetworkConfig:
+    directory: Path
+    network: dict
+    defaults: dict
+
+    @classmethod
+    def load(cls, directory: Path) -> "NetworkConfig":
+        directory = Path(directory)
+        network_path = directory / NETWORK_FILE
+        defaults_path = directory / DEFAULTS_FILE
+        with network_path.open() as f:
+            network = yaml.load(f, Loader=YAML_LOADER) or {}
+        if not isinstance(network, dict):
+            raise ValueError(f"Invalid network file structure: {network_path}")
+        if defaults_path.exists():
+            with defaults_path.open() as f:
+                defaults = yaml.load(f, Loader=YAML_LOADER) or {}
+        else:
+            defaults = {}
+        return cls(directory=directory, network=network, defaults=defaults)
+
+    @property
+    def defaults_path(self) -> Path:
+        return self.directory / DEFAULTS_FILE
+
+    @property
+    def nodes(self) -> list[dict]:
+        return self.network.get("nodes") or []
+
+    @property
+    def plugins(self) -> dict:
+        return self.network.get("plugins") or {}
+
+    @property
+    def caddy_enabled(self) -> bool:
+        return bool((self.network.get("caddy") or {}).get("enabled", False))
+
+    @property
+    def fork_observer(self) -> dict:
+        return self.network.get("fork_observer") or {}
+
+    @property
+    def fork_observer_enabled(self) -> bool:
+        return bool(self.fork_observer.get("enabled", False))
+
+    @property
+    def logging_required(self) -> bool:
+        return logging_required(self.network, self.defaults)
+
+
 def run_parallel(function, args_list, jobs):
     """Call function with each tuple of args, at most jobs at a time, and wait for all"""
     executor = ThreadPoolExecutor(max_workers=jobs)
@@ -73,14 +124,6 @@ def run_parallel(function, args_list, jobs):
     for future in futures:
         if future.exception():
             click.echo(f"Error: {future.exception()}")
-
-
-def quiet_on_interrupt(function, *args):
-    """Process target that exits without a traceback when the deploy is cancelled"""
-    try:
-        function(*args)
-    except KeyboardInterrupt:
-        interrupted.set()
 
 
 def validate_directory(ctx, param, value):
@@ -128,6 +171,7 @@ def deploy(directory, debug, namespace, to_all_users, jobs, unknown_args):
 
 def _deploy(directory, debug, namespace, to_all_users, jobs=DEFAULT_DEPLOY_JOBS):
     """Deploy a warnet with topology loaded from <directory>"""
+    interrupted.clear()
     directory = Path(directory)
 
     if to_all_users:
@@ -137,52 +181,42 @@ def _deploy(directory, debug, namespace, to_all_users, jobs=DEFAULT_DEPLOY_JOBS)
         return
 
     if (directory / NETWORK_FILE).exists():
-        run_plugins(directory, HookValue.PRE_DEPLOY, namespace, jobs=jobs)
+        config = NetworkConfig.load(directory)
+        run_plugins(config, HookValue.PRE_DEPLOY, namespace, jobs=jobs)
 
-        processes = []
         # Deploy logging CRD first to avoid synchronisation issues
-        deploy_logging_crd(directory, debug)
+        deploy_logging_crd(config, debug)
 
-        logging_process = Process(
-            target=quiet_on_interrupt, args=(deploy_logging_stack, directory, debug)
-        )
-        logging_process.start()
-        processes.append(logging_process)
+        executor = ThreadPoolExecutor(max_workers=4)
+        background = []
+        try:
+            background.append(executor.submit(deploy_logging_stack, config, debug))
+            run_plugins(config, HookValue.PRE_NETWORK, namespace, jobs=jobs)
 
-        run_plugins(directory, HookValue.PRE_NETWORK, namespace, jobs=jobs)
+            network_future = executor.submit(deploy_network, config, debug, namespace, jobs)
+            background.append(executor.submit(deploy_ingress, config, debug))
+            background.append(executor.submit(deploy_caddy, config, debug))
 
-        network_process = Process(
-            target=quiet_on_interrupt, args=(deploy_network, directory, debug, namespace, jobs)
-        )
-        network_process.start()
+            # Wait for the network deployment to complete before post-network hooks and fork-observer
+            network_future.result()
 
-        ingress_process = Process(
-            target=quiet_on_interrupt, args=(deploy_ingress, directory, debug)
-        )
-        ingress_process.start()
-        processes.append(ingress_process)
+            run_plugins(config, HookValue.POST_NETWORK, namespace, jobs=jobs)
+            background.append(executor.submit(deploy_fork_observer, config, debug, namespace))
 
-        caddy_process = Process(target=quiet_on_interrupt, args=(deploy_caddy, directory, debug))
-        caddy_process.start()
-        processes.append(caddy_process)
+            wait(background)
+        except KeyboardInterrupt:
+            interrupted.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        executor.shutdown()
 
-        # Wait for the network process to complete
-        network_process.join()
+        errors = [f.exception() for f in background if f.exception() is not None]
+        if errors:
+            for err in errors:
+                click.echo(f"Error: {err}")
+            raise errors[0]
 
-        run_plugins(directory, HookValue.POST_NETWORK, namespace, jobs=jobs)
-
-        # Start the fork observer process immediately after network process completes
-        fork_observer_process = Process(
-            target=quiet_on_interrupt, args=(deploy_fork_observer, directory, debug, namespace)
-        )
-        fork_observer_process.start()
-        processes.append(fork_observer_process)
-
-        # Wait for all other processes to complete
-        for p in processes:
-            p.join()
-
-        run_plugins(directory, HookValue.POST_DEPLOY, namespace, jobs=jobs)
+        run_plugins(config, HookValue.POST_DEPLOY, namespace, jobs=jobs)
 
     elif (directory / NAMESPACES_FILE).exists():
         deploy_namespaces(directory, jobs)
@@ -192,42 +226,61 @@ def _deploy(directory, debug, namespace, to_all_users, jobs=DEFAULT_DEPLOY_JOBS)
         )
 
 
-_network_plugins_lock = threading.Lock()
+@contextmanager
+def _yaml_override_file(override: Optional[dict], **dump_kwargs):
+    if not override:
+        yield None
+        return
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
+            yaml.dump(override, temp_file, **dump_kwargs)
+            temp_path = Path(temp_file.name)
+        yield temp_path
+    finally:
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
 
 
-@functools.lru_cache
-def _network_plugins(network_file_path: Path, mtime: float) -> dict:
-    with network_file_path.open() as f:
-        network_file = yaml.load(f, Loader=YAML_LOADER) or {}
-    if not isinstance(network_file, dict):
-        raise ValueError(f"Invalid network file structure: {network_file_path}")
-    return network_file.get("plugins", {})
-
-
-def network_plugins(network_file_path: Path) -> dict:
-    """
-    The plugins section of a network file. Plugins run for every node, and parsing
-    the network file of a large imported network takes seconds, so parse it once.
-    """
-    # One thread parses it, the others wait for the cached result
-    with _network_plugins_lock:
-        return _network_plugins(network_file_path, network_file_path.stat().st_mtime)
+def helm_upgrade_install(
+    release: str,
+    chart: str | Path,
+    *,
+    namespace: Optional[str] = None,
+    create_namespace: bool = False,
+    values_files: tuple[Path | str, ...] = (),
+    override: Optional[dict] = None,
+    override_dump_kwargs: Optional[dict] = None,
+    set_json: Optional[dict[str, object]] = None,
+    debug: bool = False,
+) -> None:
+    with _yaml_override_file(override, **(override_dump_kwargs or {})) as override_path:
+        cmd = [*HELM_UPGRADE_INSTALL, release, str(chart)]
+        if namespace:
+            cmd.extend(["--namespace", namespace])
+        if create_namespace:
+            cmd.append("--create-namespace")
+        for values_file in values_files:
+            cmd.extend(["-f", str(values_file)])
+        if override_path:
+            cmd.extend(["-f", str(override_path)])
+        for key, value in (set_json or {}).items():
+            cmd.extend(["--set-json", f"{key}={json.dumps(value)}"])
+        if debug:
+            cmd.append("--debug")
+        stream_command(cmd)
 
 
 def run_plugins(
-    directory,
+    config: NetworkConfig,
     hook_value: HookValue,
     namespace,
     annex: Optional[dict] = None,
     jobs=DEFAULT_DEPLOY_JOBS,
 ):
     """Run the plugin commands within a given hook value"""
-
-    network_file_path = directory / NETWORK_FILE
     commands = []
-
-    plugins_section = network_plugins(network_file_path)
-    hook_section = plugins_section.get(hook_value.value, {})
+    hook_section = config.plugins.get(hook_value.value, {})
     for plugin_name, plugin_content in hook_section.items():
         match (plugin_name, plugin_content):
             case (str(), dict()):
@@ -242,10 +295,13 @@ def run_plugins(
                     PLUGIN_ANNEX: annex,
                 }
 
-                cmd = (
-                    f"{sys.executable} {network_file_path.parent / entrypoint_path / Path('plugin.py')} entrypoint "
-                    f"'{json.dumps(plugin_content)}' '{json.dumps(warnet_content)}'"
-                )
+                cmd = [
+                    sys.executable,
+                    str(config.directory / entrypoint_path / "plugin.py"),
+                    "entrypoint",
+                    json.dumps(plugin_content),
+                    json.dumps(warnet_content),
+                ]
                 print(
                     f"Queuing {hook_value.value} plugin command: {plugin_name} with {plugin_content}"
                 )
@@ -274,14 +330,6 @@ def logging_required(network: dict, defaults: dict) -> bool:
     return False
 
 
-def check_logging_required(directory: Path):
-    with (directory / DEFAULTS_FILE).open() as f:
-        defaults = yaml.load(f, Loader=YAML_LOADER) or {}
-    with (directory / NETWORK_FILE).open() as f:
-        network = yaml.load(f, Loader=YAML_LOADER) or {}
-    return logging_required(network, defaults)
-
-
 def init_scenarios(network: dict, defaults: dict) -> tuple[bool, list]:
     """
     Whether the network needs ln_init (any node, or node-defaults, has LN
@@ -300,12 +348,12 @@ def init_scenarios(network: dict, defaults: dict) -> tuple[bool, list]:
     return needs_ln_init, addconnections
 
 
-def deploy_logging_crd(directory: Path, debug: bool) -> bool:
+def deploy_logging_crd(config: NetworkConfig, debug: bool) -> bool:
     """
-    This function exists so we can parallelise the rest of the loggin stack
+    This function exists so we can parallelise the rest of the logging stack
     installation
     """
-    if not check_logging_required(directory):
+    if not config.logging_required:
         return False
 
     click.echo(
@@ -317,8 +365,8 @@ def deploy_logging_crd(directory: Path, debug: bool) -> bool:
     return True
 
 
-def deploy_logging_stack(directory: Path, debug: bool) -> bool:
-    if not check_logging_required(directory):
+def deploy_logging_stack(config: NetworkConfig, debug: bool) -> bool:
+    if not config.logging_required:
         return False
 
     click.echo("Deploying logging stack")
@@ -328,27 +376,23 @@ def deploy_logging_stack(directory: Path, debug: bool) -> bool:
     return True
 
 
-def deploy_caddy(directory: Path, debug: bool):
-    network_file_path = directory / NETWORK_FILE
-    with network_file_path.open() as f:
-        network_file = yaml.load(f, Loader=YAML_LOADER)
-
+def deploy_caddy(config: NetworkConfig, debug: bool):
     namespace = LOGGING_NAMESPACE
     # TODO: get this from the helm chart
     name = "caddy"
 
     # Only start if configured in the network file
-    if not network_file.get(name, {}).get("enabled", False):
+    if not config.caddy_enabled:
         return
 
     # configure reverse proxy to webservers in the network
     services = []
     # built-in services
-    if check_logging_required(directory):
+    if config.logging_required:
         services.append(
             {"title": "Grafana", "path": "/grafana/", "host": "loki-grafana", "port": 80}
         )
-    if network_file.get("fork_observer", {}).get("enabled", False):
+    if config.fork_observer_enabled:
         services.append(
             {
                 "title": "Fork Observer",
@@ -358,31 +402,26 @@ def deploy_caddy(directory: Path, debug: bool):
             }
         )
     # add any extra services
-    services += network_file.get("services", {})
+    services += config.network.get("services") or []
 
     click.echo(f"Adding services to dashboard: {json.dumps(services, indent=2)}")
 
-    cmd = (
-        f"{HELM_COMMAND} {name} {CADDY_CHART} "
-        f"--namespace {namespace} --create-namespace "
-        f"--set-json services='{json.dumps(services)}'"
+    helm_upgrade_install(
+        name,
+        CADDY_CHART,
+        namespace=namespace,
+        create_namespace=True,
+        set_json={"services": services},
+        debug=debug,
     )
-    if debug:
-        cmd += " --debug"
-
-    stream_command(cmd)
 
     wait_for_pod_ready(name, namespace)
     click.echo("\nTo access the warnet dashboard run:\n  warnet dashboard")
 
 
-def deploy_ingress(directory: Path, debug: bool):
-    # Deploy ingress if either logging or fork observer is enabled
-    network_file_path = directory / NETWORK_FILE
-    with network_file_path.open() as f:
-        network_file = yaml.load(f, Loader=YAML_LOADER)
+def deploy_ingress(config: NetworkConfig, debug: bool):
     # Only start if caddy is enabled in the network file
-    if not network_file.get("caddy", {}).get("enabled", False):
+    if not config.caddy_enabled:
         return
     click.echo("Deploying ingress controller")
 
@@ -394,28 +433,18 @@ def deploy_ingress(directory: Path, debug: bool):
     return True
 
 
-def deploy_fork_observer(directory: Path, debug: bool, namespace: Optional[str] = None) -> bool:
-    network_file_path = directory / NETWORK_FILE
-    with network_file_path.open() as f:
-        network_file = yaml.load(f, Loader=YAML_LOADER)
-
+def deploy_fork_observer(
+    config: NetworkConfig, debug: bool, namespace: Optional[str] = None
+) -> bool:
     # Only start if configured in the network file
-    fo_config = network_file.get("fork_observer", {})
-    if not fo_config.get("enabled", False):
+    if not config.fork_observer_enabled:
         return False
 
     tank_namespace = get_default_namespace_or(namespace)
-    fo_namespace = LOGGING_NAMESPACE
-    cmd = f"{HELM_COMMAND} 'fork-observer' {FORK_OBSERVER_CHART} --namespace {fo_namespace} --create-namespace"
-    if debug:
-        cmd += " --debug"
-
     override_string = ""
 
     # Add an entry for each node in the graph
-    for i, tank in enumerate(get_mission("tank")):
-        if tank.metadata.namespace != tank_namespace:
-            continue
+    for i, tank in enumerate(get_mission("tank", namespace=tank_namespace)):
         node_name = tank.metadata.name
         for container in tank.spec.containers:
             if container.name == "bitcoincore":
@@ -437,101 +466,69 @@ rpc_password = "{FORK_OBSERVER_RPC_PASSWORD}"
 
         override_string += node_config
 
-    # Create yaml string using multi-line string format
-    override_string = override_string.strip()
+    fo_config = config.fork_observer
     interval = fo_config.get("configQueryInterval", fo_config.get("configQueryinterval", 20))
-    v = {
-        "config": override_string,
+    override_values = {
+        "config": override_string.strip(),
         "configQueryInterval": f"query_interval = {interval}",
     }
-    yaml_string = yaml.dump(v, default_style="|", default_flow_style=False)
+    helm_upgrade_install(
+        "fork-observer",
+        FORK_OBSERVER_CHART,
+        namespace=LOGGING_NAMESPACE,
+        create_namespace=True,
+        override=override_values,
+        override_dump_kwargs={"default_style": "|", "default_flow_style": False},
+        debug=debug,
+    )
+    return True
 
-    # Dump to yaml tempfile and clean it up after helm completes
-    temp_override_file_path = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
-            temp_file.write(yaml_string)
-            temp_override_file_path = Path(temp_file.name)
 
-        cmd = f"{cmd} -f {temp_override_file_path}"
-        stream_command(cmd)
-        return True
-    finally:
-        if temp_override_file_path and temp_override_file_path.exists():
-            temp_override_file_path.unlink()
+def _run_init_scenario(script_name: str, namespace: str) -> None:
+    name = _run(
+        scenario_file=SCENARIOS_DIR / script_name,
+        debug=False,
+        source_dir=SCENARIOS_DIR,
+        additional_args=("--timeout-factor=0",),
+        admin=True,
+        namespace=namespace,
+    )
+    wait_for_pod_ready(name, namespace=namespace)
+    _logs(pod_name=name, follow=True, namespace=namespace)
 
 
 def deploy_network(
-    directory: Path,
+    config: NetworkConfig,
     debug: bool = False,
     namespace: Optional[str] = None,
     jobs=DEFAULT_DEPLOY_JOBS,
 ):
     namespace = get_default_namespace_or(namespace)
-    network_file_path = directory / NETWORK_FILE
-    default_file_path = directory / DEFAULTS_FILE
 
-    with network_file_path.open() as f:
-        network_file = yaml.load(f, Loader=YAML_LOADER)
-
-    with default_file_path.open() as f:
-        default_file = yaml.load(f, Loader=YAML_LOADER)
-
-    needs_ln_init, addconnections = init_scenarios(network_file, default_file)
+    needs_ln_init, addconnections = init_scenarios(config.network, config.defaults)
 
     run_parallel(
         deploy_single_node,
-        [(node, directory, debug, namespace) for node in network_file["nodes"]],
+        [(node, config, debug, namespace) for node in config.nodes],
         jobs,
     )
 
     if addconnections:
-        name = _run(
-            scenario_file=SCENARIOS_DIR / "addconnection_init.py",
-            debug=False,
-            source_dir=SCENARIOS_DIR,
-            additional_args=("--timeout-factor=0",),
-            admin=True,
-            namespace=namespace,
-        )
-        wait_for_pod_ready(name, namespace=namespace)
-        _logs(pod_name=name, follow=True, namespace=namespace)
+        _run_init_scenario("addconnection_init.py", namespace)
 
     if needs_ln_init:
-        name = _run(
-            scenario_file=SCENARIOS_DIR / "ln_init.py",
-            debug=False,
-            source_dir=SCENARIOS_DIR,
-            additional_args=("--timeout-factor=0",),
-            admin=True,
-            namespace=namespace,
-        )
-        wait_for_pod_ready(name, namespace=namespace)
-        _logs(pod_name=name, follow=True, namespace=namespace)
+        _run_init_scenario("ln_init.py", namespace)
 
 
-def deploy_single_node(node, directory: Path, debug: bool, namespace: str):
-    defaults_file_path = directory / DEFAULTS_FILE
-    click.echo(f"Deploying node: {node.get('name')}")
-    temp_override_file_path = ""
+def deploy_single_node(node, config: NetworkConfig, debug: bool, namespace: str):
+    node_name = node.get("name")
+    click.echo(f"Deploying node: {node_name}")
     try:
-        node_name = node.get("name")
         node_config_override = {k: v for k, v in node.items() if k != "name"}
-
-        defaults_file_path = directory / DEFAULTS_FILE
-        cmd = f"{HELM_COMMAND} {node_name} {BITCOIN_CHART_LOCATION} --namespace {namespace} -f {defaults_file_path}"
-        if debug:
-            cmd += " --debug"
-
-        if node_config_override:
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
-                yaml.dump(node_config_override, temp_file)
-                temp_override_file_path = Path(temp_file.name)
-            cmd = f"{cmd} -f {temp_override_file_path}"
 
         # Already one of the parallel jobs, run its plugins one at a time
         run_plugins(
-            directory,
+            config,
             HookValue.PRE_NODE,
             namespace,
             annex={AnnexMember.NODE_NAME.value: node_name},
@@ -542,10 +539,17 @@ def deploy_single_node(node, directory: Path, debug: bool, namespace: str):
         if interrupted.is_set():
             return
 
-        stream_command(cmd)
+        helm_upgrade_install(
+            node_name,
+            BITCOIN_CHART_LOCATION,
+            namespace=namespace,
+            values_files=(config.defaults_path,),
+            override=node_config_override or None,
+            debug=debug,
+        )
 
         run_plugins(
-            directory,
+            config,
             HookValue.POST_NODE,
             namespace,
             annex={AnnexMember.NODE_NAME.value: node_name},
@@ -556,9 +560,6 @@ def deploy_single_node(node, directory: Path, debug: bool, namespace: str):
         if not interrupted.is_set():
             click.echo(f"Error: {e}")
         return
-    finally:
-        if temp_override_file_path:
-            Path(temp_override_file_path).unlink()
 
 
 def deploy_namespaces(directory: Path, jobs=DEFAULT_DEPLOY_JOBS):
@@ -585,28 +586,19 @@ def deploy_namespaces(directory: Path, jobs=DEFAULT_DEPLOY_JOBS):
 
 
 def deploy_single_namespace(namespace, defaults_file_path: Path):
-    click.echo(f"Deploying namespace: {namespace.get('name')}")
-    temp_override_file_path = ""
+    namespace_name = namespace.get("name")
+    click.echo(f"Deploying namespace: {namespace_name}")
     try:
-        namespace_name = namespace.get("name")
-        namespace_config_override = {k: v for k, v in namespace.items() if k != "name"}
-
-        cmd = f"{HELM_COMMAND} {namespace_name} {NAMESPACES_CHART_LOCATION} -f {defaults_file_path}"
-
-        if namespace_config_override:
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
-                yaml.dump(namespace_config_override, temp_file)
-                temp_override_file_path = Path(temp_file.name)
-            cmd = f"{cmd} -f {temp_override_file_path}"
-
         if interrupted.is_set():
             return
-
-        stream_command(cmd)
+        namespace_config_override = {k: v for k, v in namespace.items() if k != "name"}
+        helm_upgrade_install(
+            namespace_name,
+            NAMESPACES_CHART_LOCATION,
+            values_files=(defaults_file_path,),
+            override=namespace_config_override or None,
+        )
     except Exception as e:
         if not interrupted.is_set():
             click.echo(f"Error: {e}")
         return
-    finally:
-        if temp_override_file_path:
-            Path(temp_override_file_path).unlink()

@@ -14,7 +14,7 @@ LOGGING_NAMESPACE = "warnet-logging"
 INGRESS_NAMESPACE = "ingress"
 WARGAMES_NAMESPACE_PREFIX = "wargames-"
 KUBE_INTERNAL_NAMESPACES = ["kube-node-lease", "kube-public", "kube-system", "kubernetes-dashboard"]
-HELM_COMMAND = "helm upgrade --install"
+HELM_UPGRADE_INSTALL = ("helm", "upgrade", "--install")
 
 TANK_MISSION = "tank"
 COMMANDER_MISSION = "commander"
@@ -82,37 +82,115 @@ KUBECONFIG = os.environ.get("KUBECONFIG", os.path.expanduser("~/.kube/config"))
 KUBECONFIG_UNDO = KUBECONFIG + "_warnet_undo"
 
 LOGGING_CRD_COMMANDS = [
-    "helm repo add prometheus-community https://prometheus-community.github.io/helm-charts",
-    "helm repo update",
-    "helm upgrade --install prometheus-operator-crds prometheus-community/prometheus-operator-crds",
+    [
+        "helm",
+        "repo",
+        "add",
+        "prometheus-community",
+        "https://prometheus-community.github.io/helm-charts",
+    ],
+    ["helm", "repo", "update"],
+    [
+        *HELM_UPGRADE_INSTALL,
+        "prometheus-operator-crds",
+        "prometheus-community/prometheus-operator-crds",
+    ],
 ]
 
 # Helm commands for logging setup
 # TODO: also lots of hardcode stuff in these helm commands, will need to fix this when moving to helm charts
 LOGGING_HELM_COMMANDS = [
-    "helm repo add grafana https://grafana.github.io/helm-charts",
-    "helm repo add prometheus-community https://prometheus-community.github.io/helm-charts",
-    "helm repo update",
-    f"helm upgrade --install --namespace warnet-logging --create-namespace --values {MANIFESTS_DIR}/loki_values.yaml loki grafana/loki --version 5.47.2",
-    "helm upgrade --install --namespace warnet-logging promtail grafana/promtail --create-namespace",
-    "helm upgrade --install --namespace warnet-logging prometheus prometheus-community/kube-prometheus-stack --namespace warnet-logging --create-namespace --set grafana.enabled=false --set prometheus.prometheusSpec.maximumStartupDurationSeconds=300",
-    f"helm upgrade --install grafana-dashboards {CHARTS_DIR}/grafana-dashboards --namespace warnet-logging --create-namespace",
-    f"helm upgrade --install --namespace warnet-logging --create-namespace loki-grafana grafana/grafana --values {MANIFESTS_DIR}/grafana_values.yaml",
+    ["helm", "repo", "add", "grafana", "https://grafana.github.io/helm-charts"],
+    [
+        "helm",
+        "repo",
+        "add",
+        "prometheus-community",
+        "https://prometheus-community.github.io/helm-charts",
+    ],
+    ["helm", "repo", "update"],
+    [
+        *HELM_UPGRADE_INSTALL,
+        "--namespace",
+        LOGGING_NAMESPACE,
+        "--create-namespace",
+        "--values",
+        str(MANIFESTS_DIR / "loki_values.yaml"),
+        "loki",
+        "grafana/loki",
+        "--version",
+        "5.47.2",
+    ],
+    [
+        *HELM_UPGRADE_INSTALL,
+        "--namespace",
+        LOGGING_NAMESPACE,
+        "promtail",
+        "grafana/promtail",
+        "--create-namespace",
+    ],
+    [
+        *HELM_UPGRADE_INSTALL,
+        "--namespace",
+        LOGGING_NAMESPACE,
+        "prometheus",
+        "prometheus-community/kube-prometheus-stack",
+        "--create-namespace",
+        "--set",
+        "grafana.enabled=false",
+        "--set",
+        "prometheus.prometheusSpec.maximumStartupDurationSeconds=300",
+    ],
+    [
+        *HELM_UPGRADE_INSTALL,
+        "grafana-dashboards",
+        str(CHARTS_DIR / "grafana-dashboards"),
+        "--namespace",
+        LOGGING_NAMESPACE,
+        "--create-namespace",
+    ],
+    [
+        *HELM_UPGRADE_INSTALL,
+        "--namespace",
+        LOGGING_NAMESPACE,
+        "--create-namespace",
+        "loki-grafana",
+        "grafana/grafana",
+        "--values",
+        str(MANIFESTS_DIR / "grafana_values.yaml"),
+    ],
 ]
 
 
 INGRESS_HELM_COMMANDS = [
-    "helm repo add ingress-nginx https://kubernetes.github.io/ingress-nginx",
-    "helm repo update",
-    f"helm upgrade --install ingress-nginx ingress-nginx/ingress-nginx --namespace {INGRESS_NAMESPACE} --create-namespace --set controller.progressDeadlineSeconds=600",
+    ["helm", "repo", "add", "ingress-nginx", "https://kubernetes.github.io/ingress-nginx"],
+    ["helm", "repo", "update"],
+    [
+        *HELM_UPGRADE_INSTALL,
+        "ingress-nginx",
+        "ingress-nginx/ingress-nginx",
+        "--namespace",
+        INGRESS_NAMESPACE,
+        "--create-namespace",
+        "--set",
+        "controller.progressDeadlineSeconds=600",
+    ],
 ]
 
 # metrics-server provides the CPU and memory usage of nodes and pods (kubectl top)
 METRICS_API_SERVICE = "v1beta1.metrics.k8s.io"
 METRICS_SERVER_HELM_COMMANDS = [
-    "helm repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/",
-    "helm repo update metrics-server",
-    "helm upgrade --install metrics-server metrics-server/metrics-server --namespace kube-system --version 3.14.0",
+    ["helm", "repo", "add", "metrics-server", "https://kubernetes-sigs.github.io/metrics-server/"],
+    ["helm", "repo", "update", "metrics-server"],
+    [
+        *HELM_UPGRADE_INSTALL,
+        "metrics-server",
+        "metrics-server/metrics-server",
+        "--namespace",
+        "kube-system",
+        "--version",
+        "3.14.0",
+    ],
 ]
 # Kubelets of local clusters have self-signed certificates metrics-server must accept
 LOCAL_CLUSTER_CONTEXTS = (

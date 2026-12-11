@@ -6,7 +6,6 @@ import sys
 import time
 import zipapp
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from multiprocessing import Pool
 from pathlib import Path
 from typing import Optional
 
@@ -123,36 +122,16 @@ def stop_scenario(scenario_name):
     )
 
 
-def _stop_single(scenario: str) -> str:
-    """
-    Stop a single scenario
-
-    Args:
-        scenario: Name of the scenario to stop
-
-    Returns:
-        str: Message indicating the scenario has been stopped
-    """
-    stop_scenario(scenario)
-    return f"Stopped scenario: {scenario}"
-
-
 def stop_all_scenarios(scenarios) -> None:
-    """
-    Stop all active scenarios in parallel using multiprocessing
-
-    Args:
-        scenarios: List of scenario names to stop
-
-    Returns:
-        None
-    """
-
-    with console.status("[bold yellow]Stopping all scenarios...[/bold yellow]"), Pool() as pool:
-        results = pool.map(_stop_single, scenarios)
-
-    for result in results:
-        console.print(f"[bold green]{result}[/bold green]")
+    """Stop all active scenarios in parallel."""
+    with (
+        console.status("[bold yellow]Stopping all scenarios...[/bold yellow]"),
+        ThreadPoolExecutor(max_workers=min(10, len(scenarios))) as executor,
+    ):
+        futures = {executor.submit(stop_scenario, sc): sc for sc in scenarios}
+        for future in as_completed(futures):
+            future.result()
+            console.print(f"[bold green]Stopped scenario: {futures[future]}[/bold green]")
 
     console.print("[bold green]All scenarios have been stopped.[/bold green]")
 

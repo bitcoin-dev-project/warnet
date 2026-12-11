@@ -2,12 +2,10 @@ import math
 from pathlib import Path
 
 import click
-import yaml
 from rich.console import Console
 from rich.table import Table
 
-from .constants import DEFAULTS_FILE, NETWORK_FILE
-from .deploy import init_scenarios, logging_required
+from .deploy import NetworkConfig, init_scenarios, logging_required
 
 LN_IMPLS = ("lnd", "cln", "eclair", "ldk")
 
@@ -92,13 +90,10 @@ DIGITALOCEAN_SIZES = {
 def plan(directory, max_pods, system_pods, max_nodes):
     """Estimate the Kubernetes cluster (node count and size) a network needs"""
     directory = Path(directory)
-    with open(directory / NETWORK_FILE) as f:
-        network = yaml.load(f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)) or {}
-    with open(directory / DEFAULTS_FILE) as f:
-        defaults = yaml.safe_load(f) or {}
+    cfg = NetworkConfig.load(directory)
     console = Console()
 
-    pods = count_pods(network, defaults)
+    pods = count_pods(cfg.network, cfg.defaults)
     total_pods = sum(pods.values())
     idle_cpu = sum(n * PROFILES[kind]["idle"][0] for kind, n in pods.items()) / 1000
     idle_mem = sum(n * PROFILES[kind]["idle"][1] for kind, n in pods.items()) / 1024

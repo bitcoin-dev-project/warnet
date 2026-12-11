@@ -98,9 +98,9 @@ def metrics_available() -> bool:
 
 def install_metrics_server(console):
     _, context = config.list_kube_config_contexts(config_file=KUBECONFIG)
-    commands = list(METRICS_SERVER_HELM_COMMANDS)
+    commands = [list(cmd) for cmd in METRICS_SERVER_HELM_COMMANDS]
     if context["name"].startswith(LOCAL_CLUSTER_CONTEXTS):
-        commands[-1] += " --set 'args={--kubelet-insecure-tls}'"
+        commands[-1].extend(["--set", "args={--kubelet-insecure-tls}"])
     for command in commands:
         stream_command(command)
     console.print("Waiting for metrics-server to report the first metrics...")
