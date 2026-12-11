@@ -13,7 +13,7 @@ import yaml
 from click.testing import CliRunner
 
 from resources.scenarios.ln_framework.ln import LND
-from warnet import control, deploy, graph, k8s
+from warnet import control, deploy, graph, k8s, process
 
 
 class TestLatentBugFixes(unittest.TestCase):
@@ -65,15 +65,68 @@ class TestLatentBugFixes(unittest.TestCase):
                 captured["path"].exists(), "Temporary override file should be deleted after deploy"
             )
 
-    def test_get_default_namespace_only_blames_missing_kubectl_when_not_found(self):
-        buf = io.StringIO()
+    def test_get_default_namespace_reads_kubeconfig_context_and_invalidates_cache(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            kc = Path(tmpdir) / "config"
+            kc.write_text(
+                yaml.safe_dump(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Config",
+                        "clusters": [{"name": "c", "cluster": {"server": "https://127.0.0.1"}}],
+                        "users": [{"name": "u", "user": {"token": "t"}}],
+                        "contexts": [
+                            {
+                                "name": "ctx-a",
+                                "context": {"cluster": "c", "user": "u", "namespace": "ns-a"},
+                            }
+                        ],
+                        "current-context": "ctx-a",
+                    }
+                )
+            )
+            with patch.object(k8s, "KUBECONFIG", str(kc)):
+                self.assertEqual(k8s.get_default_namespace(), "ns-a")
+                # Rewrite kubeconfig with a different namespace and ensure cache invalidates
+                kc.write_text(
+                    yaml.safe_dump(
+                        {
+                            "apiVersion": "v1",
+                            "kind": "Config",
+                            "clusters": [{"name": "c", "cluster": {"server": "https://127.0.0.1"}}],
+                            "users": [{"name": "u", "user": {"token": "t"}}],
+                            "contexts": [
+                                {
+                                    "name": "ctx-b",
+                                    "context": {
+                                        "cluster": "c",
+                                        "user": "u",
+                                        "namespace": "ns-b-longer",
+                                    },
+                                }
+                            ],
+                            "current-context": "ctx-b",
+                        }
+                    )
+                )
+                self.assertEqual(k8s.get_default_namespace(), "ns-b-longer")
+
+    def test_get_mission_passes_label_selector(self):
+        fake_client = MagicMock()
+        fake_client.list_namespaced_pod.return_value = SimpleNamespace(items=[])
+        fake_ns = SimpleNamespace(metadata=SimpleNamespace(name="default"))
         with (
-            patch.object(k8s, "run_command", side_effect=Exception("connection refused")),
-            patch("sys.stdout", buf),
-            self.assertRaises(SystemExit),
+            patch.object(k8s, "get_static_client", return_value=fake_client),
+            patch.object(k8s, "get_namespaces", return_value=[fake_ns]),
         ):
-            k8s.get_default_namespace()
-        self.assertNotIn("kubectl is not installed", buf.getvalue())
+            k8s.get_mission("tank")
+        fake_client.list_namespaced_pod.assert_called_once_with(
+            "default", label_selector="mission=tank"
+        )
+
+    def test_run_command_argv_does_not_interpret_shell_metacharacters(self):
+        out = process.run_command(["printf", "%s", "hello; echo injected"])
+        self.assertEqual(out, "hello; echo injected")
 
     def test_write_kubeconfig_raises_k8s_error_when_dir_missing(self):
         missing = "/nonexistent_warnet_dir_xyz/config"

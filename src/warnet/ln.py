@@ -27,19 +27,26 @@ def rpc(pod: str, method: str, params: str, namespace: Optional[str]):
     print(_rpc(pod, method, params, namespace))
 
 
-def _rpc(pod_name: str, method: str, params: str = "", namespace: Optional[str] = None):
+def _rpc(
+    pod_name: str,
+    method: str,
+    params: tuple[str, ...] | list[str] | str = "",
+    namespace: Optional[str] = None,
+):
     namespace = get_default_namespace_or(namespace)
     pod = get_pod(pod_name, namespace)
     chain = pod.metadata.labels["chain"]
-    ln_client = f"lncli --network {chain}"
-    if "cln" in pod.metadata.labels["app.kubernetes.io/name"]:
-        ln_client = f"lightning-cli --network {chain}"
-    if "eclair" in pod.metadata.labels["app.kubernetes.io/name"]:
+    ln_client = ["lncli", "--network", chain]
+    app_name = pod.metadata.labels["app.kubernetes.io/name"]
+    if "cln" in app_name:
+        ln_client = ["lightning-cli", "--network", chain]
+    elif "eclair" in app_name:
         # Password is set by eclair.api.password in the eclair chart
-        ln_client = "eclair-cli -p 21satoshi"
-    if "ldk" in pod.metadata.labels["app.kubernetes.io/name"]:
-        ln_client = "ldk-server-cli"
-    cmd = f"kubectl -n {namespace} exec {pod_name} -- {ln_client} {method} {' '.join(map(str, params))}"
+        ln_client = ["eclair-cli", "-p", "21satoshi"]
+    elif "ldk" in app_name:
+        ln_client = ["ldk-server-cli"]
+    extra = params.split() if isinstance(params, str) else [str(p) for p in params]
+    cmd = ["kubectl", "-n", namespace, "exec", pod_name, "--", *ln_client, method, *extra]
     return run_command(cmd)
 
 

@@ -128,8 +128,10 @@ class BitcoinRPCRPCArgsTest(TestBase):
                     _rpc(self.tank, method, params, self.namespace)
                     called_args = mock_run_command.call_args[0][0]
                     self.captured_cmds.append(called_args)
-                    # Parse the command string into arguments for comparison
-                    parsed_args = shlex.split(called_args)
+                    # Support both argv lists and legacy command strings
+                    parsed_args = (
+                        shlex.split(called_args) if isinstance(called_args, str) else called_args
+                    )
                     assert parsed_args[-len(expected_suffix) :] == expected_suffix, (
                         f"Params: {params} | Got: {parsed_args[-len(expected_suffix) :]} | Expected: {expected_suffix}"
                     )

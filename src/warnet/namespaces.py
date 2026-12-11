@@ -10,7 +10,7 @@ from .constants import (
     NAMESPACES_FILE,
     WARGAMES_NAMESPACE_PREFIX,
 )
-from .process import run_command, stream_command
+from .k8s import delete_namespace, get_namespaces_by_type
 
 
 def copy_namespaces_defaults(directory: Path):
@@ -36,11 +36,8 @@ def namespaces():
 @namespaces.command()
 def list():
     """List all active namespaces with the 'wargames-' prefix"""
-    cmd = "kubectl get namespaces -o jsonpath='{.items[*].metadata.name}'"
-    res = run_command(cmd)
-    all_namespaces = res.split()
     warnet_namespaces = [
-        ns for ns in all_namespaces if ns.startswith(f"{WARGAMES_NAMESPACE_PREFIX}")
+        ns.metadata.name for ns in get_namespaces_by_type(WARGAMES_NAMESPACE_PREFIX)
     ]
 
     if warnet_namespaces:
@@ -60,34 +57,22 @@ def destroy(destroy_all: bool, namespace: str):
     Only namespaces with the 'wargames-' prefix can be destroyed this way.
     """
     if destroy_all:
-        cmd = "kubectl get namespaces -o jsonpath='{.items[*].metadata.name}'"
-        res = run_command(cmd)
-
-        # Get the list of namespaces
-        all_namespaces = res.split()
-        warnet_namespaces = [
-            ns for ns in all_namespaces if ns.startswith(f"{WARGAMES_NAMESPACE_PREFIX}")
-        ]
-
-        if not warnet_namespaces:
+        targets = [ns.metadata.name for ns in get_namespaces_by_type(WARGAMES_NAMESPACE_PREFIX)]
+        if not targets:
             print("No warnet namespaces found to destroy.")
             return
-
-        for ns in warnet_namespaces:
-            destroy_cmd = f"kubectl delete namespace {ns}"
-            if not stream_command(destroy_cmd):
-                print(f"Failed to destroy namespace: {ns}")
-            else:
-                print(f"Destroyed namespace: {ns}")
     elif namespace:
-        if not namespace.startswith(f"{WARGAMES_NAMESPACE_PREFIX}"):
+        if not namespace.startswith(WARGAMES_NAMESPACE_PREFIX):
             print(f"Error: Can only destroy namespaces with '{WARGAMES_NAMESPACE_PREFIX}' prefix")
             return
-
-        destroy_cmd = f"kubectl delete namespace {namespace}"
-        if not stream_command(destroy_cmd):
-            print(f"Failed to destroy namespace: {namespace}")
-        else:
-            print(f"Destroyed namespace: {namespace}")
+        targets = [namespace]
     else:
         print("Error: Please specify a namespace or use --all flag.")
+        return
+
+    for ns in targets:
+        try:
+            delete_namespace(ns)
+            print(f"Destroyed namespace: {ns}")
+        except Exception as e:
+            print(f"Failed to destroy namespace {ns}: {e}")

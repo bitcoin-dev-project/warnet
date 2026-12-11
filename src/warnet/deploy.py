@@ -313,9 +313,7 @@ def deploy_logging_crd(directory: Path, debug: bool) -> bool:
     )
 
     for command in LOGGING_CRD_COMMANDS:
-        if not stream_command(command):
-            print(f"Failed to run Helm command: {command}")
-            return False
+        stream_command(command)
     return True
 
 
@@ -326,9 +324,7 @@ def deploy_logging_stack(directory: Path, debug: bool) -> bool:
     click.echo("Deploying logging stack")
 
     for command in LOGGING_HELM_COMMANDS:
-        if not stream_command(command):
-            print(f"Failed to run Helm command: {command}")
-            return False
+        stream_command(command)
     return True
 
 
@@ -374,9 +370,7 @@ def deploy_caddy(directory: Path, debug: bool):
     if debug:
         cmd += " --debug"
 
-    if not stream_command(cmd):
-        click.echo(f"Failed to run Helm command: {cmd}")
-        return
+    stream_command(cmd)
 
     wait_for_pod_ready(name, namespace)
     click.echo("\nTo access the warnet dashboard run:\n  warnet dashboard")
@@ -393,9 +387,7 @@ def deploy_ingress(directory: Path, debug: bool):
     click.echo("Deploying ingress controller")
 
     for command in INGRESS_HELM_COMMANDS:
-        if not stream_command(command):
-            print(f"Failed to run Helm command: {command}")
-            return False
+        stream_command(command)
 
     wait_for_ingress_controller()
 
@@ -462,10 +454,7 @@ rpc_password = "{FORK_OBSERVER_RPC_PASSWORD}"
             temp_override_file_path = Path(temp_file.name)
 
         cmd = f"{cmd} -f {temp_override_file_path}"
-
-        if not stream_command(cmd):
-            click.echo(f"Failed to run Helm command: {cmd}")
-            return False
+        stream_command(cmd)
         return True
     finally:
         if temp_override_file_path and temp_override_file_path.exists():
@@ -553,9 +542,7 @@ def deploy_single_node(node, directory: Path, debug: bool, namespace: str):
         if interrupted.is_set():
             return
 
-        if not stream_command(cmd):
-            click.echo(f"Failed to run Helm command: {cmd}")
-            return
+        stream_command(cmd)
 
         run_plugins(
             directory,
@@ -615,9 +602,7 @@ def deploy_single_namespace(namespace, defaults_file_path: Path):
         if interrupted.is_set():
             return
 
-        if not stream_command(cmd):
-            click.echo(f"Failed to run Helm command: {cmd}")
-            return
+        stream_command(cmd)
     except Exception as e:
         if not interrupted.is_set():
             click.echo(f"Error: {e}")

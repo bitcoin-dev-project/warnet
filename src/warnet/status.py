@@ -9,8 +9,19 @@ from rich.text import Text
 from urllib3.exceptions import MaxRetryError
 
 from .constants import COMMANDER_MISSION, LIGHTNING_MISSION, TANK_MISSION
-from .k8s import get_mission
+from .k8s import get_mission, get_pods
 from .network import _connected
+
+
+def _format_pod_status(pods):
+    return [
+        {
+            "name": pod.metadata.name,
+            "status": pod.status.phase.lower(),
+            "namespace": pod.metadata.namespace,
+        }
+        for pod in pods
+    ]
 
 
 @click.command()
@@ -19,9 +30,7 @@ def status():
     console = Console()
 
     try:
-        tanks = _get_tank_status()
-        lns = _get_ln_status()
-        scenarios = _get_deployed_scenarios()
+        all_pods = get_pods()
     except ConfigException as e:
         print(e)
         print(
@@ -41,6 +50,15 @@ def status():
             "cluster administrator."
         )
         sys.exit(1)
+
+    tank_pods = [p for p in all_pods if (p.metadata.labels or {}).get("mission") == TANK_MISSION]
+    ln_pods = [p for p in all_pods if (p.metadata.labels or {}).get("mission") == LIGHTNING_MISSION]
+    commander_pods = [
+        p for p in all_pods if (p.metadata.labels or {}).get("mission") == COMMANDER_MISSION
+    ]
+    tanks = _format_pod_status(tank_pods)
+    lns = _format_pod_status(ln_pods)
+    scenarios = _format_pod_status(commander_pods)
 
     # Create a unified table
     table = Table(title="Warnet Status", show_header=True, header_style="bold magenta")
@@ -89,40 +107,16 @@ def status():
     summary.append(f"\nTotal Tanks: {len(tanks)}", style="bold cyan")
     summary.append(f" | Active Scenarios: {active}", style="bold green")
     console.print(summary)
-    _connected(end="\r")
+    _connected(end="\r", tanks=tank_pods)
 
 
 def _get_tank_status():
-    tanks = get_mission(TANK_MISSION)
-    return [
-        {
-            "name": tank.metadata.name,
-            "status": tank.status.phase.lower(),
-            "namespace": tank.metadata.namespace,
-        }
-        for tank in tanks
-    ]
+    return _format_pod_status(get_mission(TANK_MISSION))
 
 
 def _get_ln_status():
-    tanks = get_mission(LIGHTNING_MISSION)
-    return [
-        {
-            "name": tank.metadata.name,
-            "status": tank.status.phase.lower(),
-            "namespace": tank.metadata.namespace,
-        }
-        for tank in tanks
-    ]
+    return _format_pod_status(get_mission(LIGHTNING_MISSION))
 
 
 def _get_deployed_scenarios():
-    commanders = get_mission(COMMANDER_MISSION)
-    return [
-        {
-            "name": c.metadata.name,
-            "status": c.status.phase.lower(),
-            "namespace": c.metadata.namespace,
-        }
-        for c in commanders
-    ]
+    return _format_pod_status(get_mission(COMMANDER_MISSION))

@@ -64,8 +64,9 @@ def is_connection_manual(peer):
     return bool(peer.get("connection_type") == "manual" or peer.get("addnode") is True)
 
 
-def _connected(end="\n"):
-    tanks = get_mission("tank")
+def _connected(end="\n", tanks=None):
+    if tanks is None:
+        tanks = get_mission("tank")
     for tank in tanks:
         # Get actual
         try:

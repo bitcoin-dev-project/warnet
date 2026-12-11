@@ -1,9 +1,9 @@
 import ipaddress
 import json
 import os
-import sys
 import tarfile
 import tempfile
+import threading
 from pathlib import Path
 from time import sleep, time
 from typing import Optional
@@ -19,6 +19,7 @@ from kubernetes.client.models import (
     V1PodList,
 )
 from kubernetes.client.rest import ApiException
+from kubernetes.config.config_exception import ConfigException
 from kubernetes.stream import stream
 
 from .constants import (
@@ -36,23 +37,51 @@ class K8sError(Exception):
     pass
 
 
+_k8s_lock = threading.Lock()
+_cached_kubeconfig_key: Optional[tuple[str, int, int]] = None
+_cached_core_client: Optional[CoreV1Api] = None
+_cached_default_namespace: Optional[str] = None
+
+
+def _kubeconfig_cache_key() -> Optional[tuple[str, int, int]]:
+    try:
+        st = os.stat(KUBECONFIG)
+    except OSError:
+        return None
+    return (KUBECONFIG, st.st_mtime_ns, st.st_size)
+
+
+def _ensure_kube_config() -> Optional[tuple[str, int, int]]:
+    global _cached_kubeconfig_key, _cached_core_client, _cached_default_namespace
+    key = _kubeconfig_cache_key()
+    with _k8s_lock:
+        if key is None or key != _cached_kubeconfig_key:
+            config.load_kube_config(config_file=KUBECONFIG)
+            _cached_kubeconfig_key = key
+            _cached_core_client = None
+            _cached_default_namespace = None
+        return _cached_kubeconfig_key
+
+
 def get_static_client() -> CoreV1Api:
-    config.load_kube_config(config_file=KUBECONFIG)
-    return client.CoreV1Api()
+    global _cached_core_client
+    _ensure_kube_config()
+    with _k8s_lock:
+        if _cached_core_client is None:
+            _cached_core_client = client.CoreV1Api()
+        return _cached_core_client
 
 
-def get_pods() -> list[V1Pod]:
+def get_pods(label_selector: Optional[str] = None, namespace: Optional[str] = None) -> list[V1Pod]:
     sclient = get_static_client()
+    kwargs = {"label_selector": label_selector} if label_selector else {}
+    if namespace:
+        pod_list: V1PodList = sclient.list_namespaced_pod(namespace, **kwargs)
+        return list(pod_list.items)
     pods: list[V1Pod] = []
-    namespaces = get_namespaces()
-    for ns in namespaces:
-        namespace = ns.metadata.name
-        try:
-            pod_list: V1PodList = sclient.list_namespaced_pod(namespace)
-            for pod in pod_list.items:
-                pods.append(pod)
-        except Exception as e:
-            raise e
+    for ns in get_namespaces():
+        pod_list = sclient.list_namespaced_pod(ns.metadata.name, **kwargs)
+        pods.extend(pod_list.items)
     return pods
 
 
@@ -62,13 +91,8 @@ def get_pod(name: str, namespace: Optional[str] = None) -> V1Pod:
     return sclient.read_namespaced_pod(name=name, namespace=namespace)
 
 
-def get_mission(mission: str) -> list[V1Pod]:
-    pods = get_pods()
-    crew: list[V1Pod] = []
-    for pod in pods:
-        if "mission" in pod.metadata.labels and pod.metadata.labels["mission"] == mission:
-            crew.append(pod)
-    return crew
+def get_mission(mission: str, namespace: Optional[str] = None) -> list[V1Pod]:
+    return get_pods(label_selector=f"mission={mission}", namespace=namespace)
 
 
 def get_pod_exit_status(pod_name, namespace: Optional[str] = None):
@@ -92,10 +116,24 @@ def get_persistent_volume_claims(namespace: Optional[str] = None) -> any:
     return pvcs.items
 
 
-def delete_pod(pod_name: str, namespace: Optional[str] = None):
+def delete_namespace(namespace: str) -> None:
+    sclient = get_static_client()
+    sclient.delete_namespace(name=namespace, body=V1DeleteOptions())
+
+
+def delete_pod(
+    pod_name: str,
+    namespace: Optional[str] = None,
+    grace_period_seconds: Optional[int] = None,
+):
     namespace = get_default_namespace_or(namespace)
     sclient = get_static_client()
-    sclient.delete_namespaced_pod(name=pod_name, namespace=namespace, body=V1DeleteOptions())
+    delete_options = (
+        V1DeleteOptions(grace_period_seconds=grace_period_seconds)
+        if grace_period_seconds is not None
+        else V1DeleteOptions()
+    )
+    sclient.delete_namespaced_pod(name=pod_name, namespace=namespace, body=delete_options)
     print(f"Deleted pod {pod_name}.{namespace}")
 
 
@@ -122,18 +160,20 @@ def delete_persistent_volume_claim(pvc_name: str, namespace: Optional[str] = Non
 
 
 def get_default_namespace() -> str:
-    command = "kubectl config view --minify -o jsonpath='{..namespace}'"
+    global _cached_kubeconfig_key, _cached_default_namespace
+    key = _kubeconfig_cache_key()
+    with _k8s_lock:
+        if key is not None and key == _cached_kubeconfig_key and _cached_default_namespace:
+            return _cached_default_namespace
     try:
-        kubectl_namespace = run_command(command)
-    except Exception as e:
-        print(e)
-        if "command not found" in str(e):
-            print(
-                "It looks like kubectl is not installed. Please install it to continue: "
-                "https://kubernetes.io/docs/tasks/tools/"
-            )
-        sys.exit(1)
-    return kubectl_namespace if kubectl_namespace else DEFAULT_NAMESPACE
+        _, active_context = config.list_kube_config_contexts(config_file=KUBECONFIG)
+    except ConfigException:
+        return DEFAULT_NAMESPACE
+    ns = (active_context or {}).get("context", {}).get("namespace") or DEFAULT_NAMESPACE
+    with _k8s_lock:
+        if key is not None and key == _cached_kubeconfig_key:
+            _cached_default_namespace = ns
+    return ns
 
 
 def get_default_namespace_or(namespace: Optional[str]) -> str:
@@ -227,11 +267,9 @@ def snapshot_bitcoin_datadir(
                 print(f"Error: {resp.read_stderr()}")
         resp.close()
         local_file_path = Path(local_path) / f"{pod_name}_bitcoin_data.tar.gz"
-        copy_command = (
-            f"kubectl cp {namespace}/{pod_name}:/tmp/bitcoin_data.tar.gz {local_file_path}"
+        stream_command(
+            ["kubectl", "cp", f"{namespace}/{pod_name}:/tmp/bitcoin_data.tar.gz", local_file_path]
         )
-        if not stream_command(copy_command):
-            raise Exception("Failed to copy tar file from pod to local machine")
 
         print(f"Bitcoin data exported successfully to {local_file_path}")
         cleanup_command = ["rm", "/tmp/bitcoin_data.tar.gz"]
@@ -313,7 +351,7 @@ def wait_for_ingress_controller(timeout=300):
 
 
 def wait_for_ingress_endpoint(timeout=300):
-    config.load_kube_config()
+    _ensure_kube_config()
     networking_v1 = client.NetworkingV1Api()
     start = time()
     while time() - start < timeout:
@@ -340,7 +378,7 @@ def wait_for_ingress_endpoint(timeout=300):
 
 
 def get_ingress_ip_or_host():
-    config.load_kube_config()
+    _ensure_kube_config()
     networking_v1 = client.NetworkingV1Api()
     try:
         ingress = networking_v1.read_namespaced_ingress(CADDY_INGRESS_NAME, LOGGING_NAMESPACE)
@@ -356,7 +394,7 @@ def get_host():
     # On macos, k8s runs in a VM with IP addresses that are not directly
     # accessible from the host. Look for that first and return the provided
     # by Docker Desktop or Minikube.
-    config.load_kube_config()
+    _ensure_kube_config()
     server = Configuration.get_default_copy().host
     hostname = urlparse(server).hostname
     try:
@@ -449,8 +487,9 @@ def write_file_to_container(
 
 
 def get_kubeconfig_value(jsonpath):
-    command = f"kubectl config view --minify --raw -o jsonpath={jsonpath}"
-    return run_command(command)
+    return run_command(
+        ["kubectl", "config", "view", "--minify", "--raw", "-o", f"jsonpath={jsonpath}"]
+    )
 
 
 def get_cluster_of_current_context(kubeconfig_data: dict) -> dict:
@@ -543,10 +582,17 @@ def get_token_for_service_acount(sa, duration):
     # # and enforces a 1-hour max expiration. `kubectl create token` uses a
     # # different control-plane path that preserves the default API audience and allows longer durations.
     # # `sclient.create_namespaced_service_account_token()` will NOT work :-(
-    command = (
-        f"kubectl create token {sa.metadata.name} -n {sa.metadata.namespace} --duration={duration}s"
+    return run_command(
+        [
+            "kubectl",
+            "create",
+            "token",
+            sa.metadata.name,
+            "-n",
+            sa.metadata.namespace,
+            f"--duration={duration}s",
+        ]
     )
-    return run_command(command)
 
 
 def can_delete_pods(namespace: Optional[str] = None) -> bool:
