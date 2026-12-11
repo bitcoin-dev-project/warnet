@@ -9,7 +9,14 @@ from typing import Optional
 import click
 from kubernetes.stream import stream
 
-from warnet.constants import LIGHTNING_MISSION, PLUGIN_ANNEX, AnnexMember, HookValue, WarnetContent
+from warnet.constants import (
+    ECLAIR_API_PASSWORD,
+    LIGHTNING_MISSION,
+    PLUGIN_ANNEX,
+    AnnexMember,
+    HookValue,
+    WarnetContent,
+)
 from warnet.k8s import (
     copyfile,
     download,
@@ -19,6 +26,7 @@ from warnet.k8s import (
     wait_for_init,
     write_file_to_container,
 )
+from warnet.ln import detect_ln_impl
 from warnet.process import run_command
 
 MISSION = "simln"
@@ -166,22 +174,23 @@ def _generate_activity_json(activity: Optional[list[dict]]) -> str:
 
     for i in get_mission(LIGHTNING_MISSION):
         ln_name = i.metadata.name
-        if "ldk" in i.metadata.labels["app.kubernetes.io/name"]:
+        impl = detect_ln_impl(i)
+        if impl == "ldk":
             # No SimLN release supports ldk-server yet, and SimLN's unreleased
             # backend uses API key auth which ldk-server replaced with macaroons.
             log.warning(f"SimLN does not support LDK nodes, skipping {ln_name}")
             continue
         node = {"id": ln_name}
-        if "cln" in i.metadata.labels["app.kubernetes.io/name"]:
+        if impl == "cln":
             node["address"] = f"https://{ln_name}:9736"
             node["ca_cert"] = f"/working/{ln_name}-ca.pem"
             node["client_cert"] = f"/working/{ln_name}-client.pem"
             node["client_key"] = f"/working/{ln_name}-client-key.pem"
-        elif "eclair" in i.metadata.labels["app.kubernetes.io/name"]:
+        elif impl == "eclair":
             # Password is set by eclair.api.password in the eclair chart
             node["base_url"] = f"http://{ln_name}:8080"
             node["api_username"] = ""
-            node["api_password"] = "21satoshi"
+            node["api_password"] = ECLAIR_API_PASSWORD
         else:
             node["address"] = f"https://{ln_name}:10009"
             node["macaroon"] = "/working/admin.macaroon"
@@ -200,7 +209,7 @@ def transfer_cln_certs(name):
     dst_container = "init"
     for i in get_mission(LIGHTNING_MISSION):
         ln_name = i.metadata.name
-        if "cln" in i.metadata.labels["app.kubernetes.io/name"]:
+        if detect_ln_impl(i) == "cln":
             chain = i.metadata.labels["chain"]
             cln_root = f"/root/.lightning/{chain}"
             copyfile(

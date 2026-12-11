@@ -16,6 +16,7 @@ from .constants import (
     INGRESS_NAMESPACE,
     KUBECONFIG,
     LIGHTNING_MISSION,
+    LN_IMPLS,
     LOCAL_CLUSTER_CONTEXTS,
     LOGGING_NAMESPACE,
     METRICS_API_SERVICE,
@@ -40,8 +41,6 @@ HOT_NODE = 0.9
 LOW_CPU = 0.2
 LOW_MEMORY = 0.3
 LOW_PODS = 0.5
-
-LN_IMPLS = ("lnd", "cln", "eclair", "ldk")
 
 
 @click.command()

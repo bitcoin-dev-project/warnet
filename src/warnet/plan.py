@@ -5,9 +5,8 @@ import click
 from rich.console import Console
 from rich.table import Table
 
+from .constants import LN_IMPLS
 from .deploy import NetworkConfig, init_scenarios, logging_required
-
-LN_IMPLS = ("lnd", "cln", "eclair", "ldk")
 
 # Resource usage per pod.
 # idle: (CPU millicores, memory MiB) measured with kubectl top on DigitalOcean

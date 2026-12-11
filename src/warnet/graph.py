@@ -28,6 +28,7 @@ from .constants import (
     DEFAULT_IMAGE_REPO,
     DEFAULT_TAG,
     FORK_OBSERVER_RPCAUTH,
+    LN_IMPLS,
     SUPPORTED_TAGS,
 )
 
@@ -318,8 +319,6 @@ def create():
         )
         return False
 
-
-LN_IMPLS = ["lnd", "cln", "eclair", "ldk"]
 
 # The largest channel LND accepts, even with wumbo channels enabled
 MAX_CHANNEL_CAPACITY = 1_000_000_000

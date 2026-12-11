@@ -21,6 +21,7 @@ from .constants import (
     FORK_OBSERVER_RPC_USER,
     HELM_UPGRADE_INSTALL,
     INGRESS_HELM_COMMANDS,
+    LN_IMPLS,
     LOGGING_CRD_COMMANDS,
     LOGGING_HELM_COMMANDS,
     LOGGING_NAMESPACE,
@@ -337,9 +338,8 @@ def init_scenarios(network: dict, defaults: dict) -> tuple[bool, list]:
     """
     needs_ln_init = False
     addconnections = []
-    supported_ln_projects = ["lnd", "cln", "eclair", "ldk"]
     for node in [*(network.get("nodes") or []), defaults or {}]:
-        for key in supported_ln_projects:
+        for key in LN_IMPLS:
             if key in node and "channels" in node[key]:
                 needs_ln_init = True
                 break

@@ -23,6 +23,10 @@ LIGHTNING_MISSION = "lightning"
 BITCOINCORE_CONTAINER = "bitcoincore"
 COMMANDER_CONTAINER = "commander"
 
+LN_IMPLS = ("lnd", "cln", "eclair", "ldk")
+# Password set by eclair.api.password in resources/charts/bitcoincore/charts/eclair
+ECLAIR_API_PASSWORD = "21satoshi"
+
 
 class HookValue(Enum):
     PRE_DEPLOY = "preDeploy"
