@@ -3,6 +3,7 @@ import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from dataclasses import dataclass
 from multiprocessing import Process
 from pathlib import Path
@@ -19,7 +20,7 @@ from .constants import (
     FORK_OBSERVER_CHART,
     FORK_OBSERVER_RPC_PASSWORD,
     FORK_OBSERVER_RPC_USER,
-    HELM_COMMAND,
+    HELM_UPGRADE_INSTALL,
     INGRESS_HELM_COMMANDS,
     LOGGING_CRD_COMMANDS,
     LOGGING_HELM_COMMANDS,
@@ -242,6 +243,51 @@ def _deploy(directory, debug, namespace, to_all_users, jobs=DEFAULT_DEPLOY_JOBS)
         )
 
 
+@contextmanager
+def _yaml_override_file(override: Optional[dict], **dump_kwargs):
+    if not override:
+        yield None
+        return
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
+            yaml.dump(override, temp_file, **dump_kwargs)
+            temp_path = Path(temp_file.name)
+        yield temp_path
+    finally:
+        if temp_path and temp_path.exists():
+            temp_path.unlink()
+
+
+def helm_upgrade_install(
+    release: str,
+    chart: str | Path,
+    *,
+    namespace: Optional[str] = None,
+    create_namespace: bool = False,
+    values_files: tuple[Path | str, ...] = (),
+    override: Optional[dict] = None,
+    override_dump_kwargs: Optional[dict] = None,
+    set_json: Optional[dict[str, object]] = None,
+    debug: bool = False,
+) -> None:
+    with _yaml_override_file(override, **(override_dump_kwargs or {})) as override_path:
+        cmd = [*HELM_UPGRADE_INSTALL, release, str(chart)]
+        if namespace:
+            cmd.extend(["--namespace", namespace])
+        if create_namespace:
+            cmd.append("--create-namespace")
+        for values_file in values_files:
+            cmd.extend(["-f", str(values_file)])
+        if override_path:
+            cmd.extend(["-f", str(override_path)])
+        for key, value in (set_json or {}).items():
+            cmd.extend(["--set-json", f"{key}={json.dumps(value)}"])
+        if debug:
+            cmd.append("--debug")
+        stream_command(cmd)
+
+
 def run_plugins(
     config: NetworkConfig,
     hook_value: HookValue,
@@ -266,10 +312,13 @@ def run_plugins(
                     PLUGIN_ANNEX: annex,
                 }
 
-                cmd = (
-                    f"{sys.executable} {config.directory / entrypoint_path / Path('plugin.py')} entrypoint "
-                    f"'{json.dumps(plugin_content)}' '{json.dumps(warnet_content)}'"
-                )
+                cmd = [
+                    sys.executable,
+                    str(config.directory / entrypoint_path / "plugin.py"),
+                    "entrypoint",
+                    json.dumps(plugin_content),
+                    json.dumps(warnet_content),
+                ]
                 print(
                     f"Queuing {hook_value.value} plugin command: {plugin_name} with {plugin_content}"
                 )
@@ -374,15 +423,14 @@ def deploy_caddy(config: NetworkConfig, debug: bool):
 
     click.echo(f"Adding services to dashboard: {json.dumps(services, indent=2)}")
 
-    cmd = (
-        f"{HELM_COMMAND} {name} {CADDY_CHART} "
-        f"--namespace {namespace} --create-namespace "
-        f"--set-json services='{json.dumps(services)}'"
+    helm_upgrade_install(
+        name,
+        CADDY_CHART,
+        namespace=namespace,
+        create_namespace=True,
+        set_json={"services": services},
+        debug=debug,
     )
-    if debug:
-        cmd += " --debug"
-
-    stream_command(cmd)
 
     wait_for_pod_ready(name, namespace)
     click.echo("\nTo access the warnet dashboard run:\n  warnet dashboard")
@@ -410,11 +458,6 @@ def deploy_fork_observer(
         return False
 
     tank_namespace = get_default_namespace_or(namespace)
-    fo_namespace = LOGGING_NAMESPACE
-    cmd = f"{HELM_COMMAND} 'fork-observer' {FORK_OBSERVER_CHART} --namespace {fo_namespace} --create-namespace"
-    if debug:
-        cmd += " --debug"
-
     override_string = ""
 
     # Add an entry for each node in the graph
@@ -440,29 +483,35 @@ rpc_password = "{FORK_OBSERVER_RPC_PASSWORD}"
 
         override_string += node_config
 
-    # Create yaml string using multi-line string format
-    override_string = override_string.strip()
     fo_config = config.fork_observer
     interval = fo_config.get("configQueryInterval", fo_config.get("configQueryinterval", 20))
-    v = {
-        "config": override_string,
+    override_values = {
+        "config": override_string.strip(),
         "configQueryInterval": f"query_interval = {interval}",
     }
-    yaml_string = yaml.dump(v, default_style="|", default_flow_style=False)
+    helm_upgrade_install(
+        "fork-observer",
+        FORK_OBSERVER_CHART,
+        namespace=LOGGING_NAMESPACE,
+        create_namespace=True,
+        override=override_values,
+        override_dump_kwargs={"default_style": "|", "default_flow_style": False},
+        debug=debug,
+    )
+    return True
 
-    # Dump to yaml tempfile and clean it up after helm completes
-    temp_override_file_path = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
-            temp_file.write(yaml_string)
-            temp_override_file_path = Path(temp_file.name)
 
-        cmd = f"{cmd} -f {temp_override_file_path}"
-        stream_command(cmd)
-        return True
-    finally:
-        if temp_override_file_path and temp_override_file_path.exists():
-            temp_override_file_path.unlink()
+def _run_init_scenario(script_name: str, namespace: str) -> None:
+    name = _run(
+        scenario_file=SCENARIOS_DIR / script_name,
+        debug=False,
+        source_dir=SCENARIOS_DIR,
+        additional_args=("--timeout-factor=0",),
+        admin=True,
+        namespace=namespace,
+    )
+    wait_for_pod_ready(name, namespace=namespace)
+    _logs(pod_name=name, follow=True, namespace=namespace)
 
 
 def deploy_network(
@@ -482,46 +531,17 @@ def deploy_network(
     )
 
     if addconnections:
-        name = _run(
-            scenario_file=SCENARIOS_DIR / "addconnection_init.py",
-            debug=False,
-            source_dir=SCENARIOS_DIR,
-            additional_args=("--timeout-factor=0",),
-            admin=True,
-            namespace=namespace,
-        )
-        wait_for_pod_ready(name, namespace=namespace)
-        _logs(pod_name=name, follow=True, namespace=namespace)
+        _run_init_scenario("addconnection_init.py", namespace)
 
     if needs_ln_init:
-        name = _run(
-            scenario_file=SCENARIOS_DIR / "ln_init.py",
-            debug=False,
-            source_dir=SCENARIOS_DIR,
-            additional_args=("--timeout-factor=0",),
-            admin=True,
-            namespace=namespace,
-        )
-        wait_for_pod_ready(name, namespace=namespace)
-        _logs(pod_name=name, follow=True, namespace=namespace)
+        _run_init_scenario("ln_init.py", namespace)
 
 
 def deploy_single_node(node, config: NetworkConfig, debug: bool, namespace: str):
-    click.echo(f"Deploying node: {node.get('name')}")
-    temp_override_file_path = ""
+    node_name = node.get("name")
+    click.echo(f"Deploying node: {node_name}")
     try:
-        node_name = node.get("name")
         node_config_override = {k: v for k, v in node.items() if k != "name"}
-
-        cmd = f"{HELM_COMMAND} {node_name} {BITCOIN_CHART_LOCATION} --namespace {namespace} -f {config.defaults_path}"
-        if debug:
-            cmd += " --debug"
-
-        if node_config_override:
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
-                yaml.dump(node_config_override, temp_file)
-                temp_override_file_path = Path(temp_file.name)
-            cmd = f"{cmd} -f {temp_override_file_path}"
 
         # Already one of the parallel jobs, run its plugins one at a time
         run_plugins(
@@ -536,7 +556,14 @@ def deploy_single_node(node, config: NetworkConfig, debug: bool, namespace: str)
         if interrupted.is_set():
             return
 
-        stream_command(cmd)
+        helm_upgrade_install(
+            node_name,
+            BITCOIN_CHART_LOCATION,
+            namespace=namespace,
+            values_files=(config.defaults_path,),
+            override=node_config_override or None,
+            debug=debug,
+        )
 
         run_plugins(
             config,
@@ -550,9 +577,6 @@ def deploy_single_node(node, config: NetworkConfig, debug: bool, namespace: str)
         if not interrupted.is_set():
             click.echo(f"Error: {e}")
         return
-    finally:
-        if temp_override_file_path:
-            Path(temp_override_file_path).unlink()
 
 
 def deploy_namespaces(directory: Path, jobs=DEFAULT_DEPLOY_JOBS):
@@ -579,28 +603,19 @@ def deploy_namespaces(directory: Path, jobs=DEFAULT_DEPLOY_JOBS):
 
 
 def deploy_single_namespace(namespace, defaults_file_path: Path):
-    click.echo(f"Deploying namespace: {namespace.get('name')}")
-    temp_override_file_path = ""
+    namespace_name = namespace.get("name")
+    click.echo(f"Deploying namespace: {namespace_name}")
     try:
-        namespace_name = namespace.get("name")
-        namespace_config_override = {k: v for k, v in namespace.items() if k != "name"}
-
-        cmd = f"{HELM_COMMAND} {namespace_name} {NAMESPACES_CHART_LOCATION} -f {defaults_file_path}"
-
-        if namespace_config_override:
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
-                yaml.dump(namespace_config_override, temp_file)
-                temp_override_file_path = Path(temp_file.name)
-            cmd = f"{cmd} -f {temp_override_file_path}"
-
         if interrupted.is_set():
             return
-
-        stream_command(cmd)
+        namespace_config_override = {k: v for k, v in namespace.items() if k != "name"}
+        helm_upgrade_install(
+            namespace_name,
+            NAMESPACES_CHART_LOCATION,
+            values_files=(defaults_file_path,),
+            override=namespace_config_override or None,
+        )
     except Exception as e:
         if not interrupted.is_set():
             click.echo(f"Error: {e}")
         return
-    finally:
-        if temp_override_file_path:
-            Path(temp_override_file_path).unlink()
