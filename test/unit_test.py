@@ -246,6 +246,64 @@ class TestLatentBugFixes(unittest.TestCase):
         self.assertEqual(full, payload.decode("utf-8"))
         self.assertEqual(first, '{"alias": "⚡bitcoin-café"}\n')
 
+    def test_helm_upgrade_install_cleans_up_override_on_failure(self):
+        seen_paths = []
+
+        def failing_stream(cmd):
+            idx = cmd.index("-f")
+            p = Path(cmd[idx + 1])
+            seen_paths.append(p)
+            self.assertTrue(p.exists())
+            raise RuntimeError("helm failed")
+
+        with (
+            patch.object(deploy, "stream_command", side_effect=failing_stream),
+            self.assertRaises(RuntimeError),
+        ):
+            deploy.helm_upgrade_install("tank-0000", "/chart", override={"chain": "regtest"})
+
+        self.assertEqual(len(seen_paths), 1)
+        self.assertFalse(seen_paths[0].exists())
+
+    def test_deploy_orchestrates_phases_and_parses_yaml_once(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "network.yaml").write_text(
+                yaml.safe_dump({"nodes": [{"name": "tank-0000"}], "caddy": {"enabled": False}})
+            )
+            (tmp / "node-defaults.yaml").write_text(yaml.safe_dump({"chain": "regtest"}))
+
+            order = []
+
+            def rec(label):
+                def _fn(*args, **kwargs):
+                    order.append(label)
+
+                return _fn
+
+            with (
+                patch.object(deploy, "NetworkConfig", wraps=deploy.NetworkConfig) as spy_cfg,
+                patch.object(
+                    deploy,
+                    "run_plugins",
+                    side_effect=lambda c, hook, *a, **kw: order.append(hook.value),
+                ),
+                patch.object(deploy, "deploy_logging_crd", side_effect=rec("crd")),
+                patch.object(deploy, "deploy_logging_stack", side_effect=rec("logging")),
+                patch.object(deploy, "deploy_network", side_effect=rec("network")),
+                patch.object(deploy, "deploy_ingress", side_effect=rec("ingress")),
+                patch.object(deploy, "deploy_caddy", side_effect=rec("caddy")),
+                patch.object(deploy, "deploy_fork_observer", side_effect=rec("fork_observer")),
+            ):
+                deploy._deploy(tmp, debug=False, namespace="default", to_all_users=False, jobs=2)
+
+            self.assertEqual(spy_cfg.load.call_count, 1)
+            self.assertEqual(order[0], "preDeploy")
+            self.assertEqual(order[1], "crd")
+            self.assertLess(order.index("network"), order.index("postNetwork"))
+            self.assertLess(order.index("postNetwork"), order.index("fork_observer"))
+            self.assertEqual(order[-1], "postDeploy")
+
 
 if __name__ == "__main__":
     unittest.main()

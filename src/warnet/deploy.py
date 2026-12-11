@@ -5,7 +5,6 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
-from multiprocessing import Process
 from pathlib import Path
 from typing import Optional
 
@@ -127,14 +126,6 @@ def run_parallel(function, args_list, jobs):
             click.echo(f"Error: {future.exception()}")
 
 
-def quiet_on_interrupt(function, *args):
-    """Process target that exits without a traceback when the deploy is cancelled"""
-    try:
-        function(*args)
-    except KeyboardInterrupt:
-        interrupted.set()
-
-
 def validate_directory(ctx, param, value):
     directory = Path(value)
     if not directory.is_dir():
@@ -180,6 +171,7 @@ def deploy(directory, debug, namespace, to_all_users, jobs, unknown_args):
 
 def _deploy(directory, debug, namespace, to_all_users, jobs=DEFAULT_DEPLOY_JOBS):
     """Deploy a warnet with topology loaded from <directory>"""
+    interrupted.clear()
     directory = Path(directory)
 
     if to_all_users:
@@ -192,46 +184,37 @@ def _deploy(directory, debug, namespace, to_all_users, jobs=DEFAULT_DEPLOY_JOBS)
         config = NetworkConfig.load(directory)
         run_plugins(config, HookValue.PRE_DEPLOY, namespace, jobs=jobs)
 
-        processes = []
         # Deploy logging CRD first to avoid synchronisation issues
         deploy_logging_crd(config, debug)
 
-        logging_process = Process(
-            target=quiet_on_interrupt, args=(deploy_logging_stack, config, debug)
-        )
-        logging_process.start()
-        processes.append(logging_process)
+        executor = ThreadPoolExecutor(max_workers=4)
+        background = []
+        try:
+            background.append(executor.submit(deploy_logging_stack, config, debug))
+            run_plugins(config, HookValue.PRE_NETWORK, namespace, jobs=jobs)
 
-        run_plugins(config, HookValue.PRE_NETWORK, namespace, jobs=jobs)
+            network_future = executor.submit(deploy_network, config, debug, namespace, jobs)
+            background.append(executor.submit(deploy_ingress, config, debug))
+            background.append(executor.submit(deploy_caddy, config, debug))
 
-        network_process = Process(
-            target=quiet_on_interrupt, args=(deploy_network, config, debug, namespace, jobs)
-        )
-        network_process.start()
+            # Wait for the network deployment to complete before post-network hooks and fork-observer
+            network_future.result()
 
-        ingress_process = Process(target=quiet_on_interrupt, args=(deploy_ingress, config, debug))
-        ingress_process.start()
-        processes.append(ingress_process)
+            run_plugins(config, HookValue.POST_NETWORK, namespace, jobs=jobs)
+            background.append(executor.submit(deploy_fork_observer, config, debug, namespace))
 
-        caddy_process = Process(target=quiet_on_interrupt, args=(deploy_caddy, config, debug))
-        caddy_process.start()
-        processes.append(caddy_process)
+            wait(background)
+        except KeyboardInterrupt:
+            interrupted.set()
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        executor.shutdown()
 
-        # Wait for the network process to complete
-        network_process.join()
-
-        run_plugins(config, HookValue.POST_NETWORK, namespace, jobs=jobs)
-
-        # Start the fork observer process immediately after network process completes
-        fork_observer_process = Process(
-            target=quiet_on_interrupt, args=(deploy_fork_observer, config, debug, namespace)
-        )
-        fork_observer_process.start()
-        processes.append(fork_observer_process)
-
-        # Wait for all other processes to complete
-        for p in processes:
-            p.join()
+        errors = [f.exception() for f in background if f.exception() is not None]
+        if errors:
+            for err in errors:
+                click.echo(f"Error: {err}")
+            raise errors[0]
 
         run_plugins(config, HookValue.POST_DEPLOY, namespace, jobs=jobs)
 
