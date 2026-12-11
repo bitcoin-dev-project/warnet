@@ -456,8 +456,8 @@ def _run(
 @click.command()
 @click.argument("pod_name", type=str, default="")
 @click.option("--follow", "-f", is_flag=True, default=False, help="Follow logs")
-@click.option("--namespace", type=str, default="default", show_default=True)
-def logs(pod_name: str, follow: bool, namespace: str):
+@click.option("--namespace", type=str, default=None, show_default=True)
+def logs(pod_name: str, follow: bool, namespace: Optional[str]):
     """Show the logs of a pod.
 
     If pod_name is omitted, an interactive menu lists all available commander

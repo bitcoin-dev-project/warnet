@@ -625,5 +625,5 @@ def install_kubectl_rootlessly_to_venv():
             )
 
     except Exception as e:
-        click.secho(f"Error: {e}\nCould not install helm.", fg="yellow")
+        click.secho(f"Error: {e}\nCould not install kubectl.", fg="yellow")
         sys.exit(1)

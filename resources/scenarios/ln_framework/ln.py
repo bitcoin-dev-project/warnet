@@ -1056,18 +1056,18 @@ class LND(LNNode):
         )
         # Stream output, otherwise we get a timeout error
         res = conn.getresponse()
-        stream = ""
+        if not wait_for_completion:
+            return res.readline().decode("utf8")
+        stream = bytearray()
         while True:
             try:
-                data = res.read(1)
-                if len(data) == 0:
+                chunk = res.read1(65536)
+                if not chunk:
                     break
-                if not wait_for_completion and data.decode("utf8") == "\n":
-                    break
-                stream += data.decode("utf8")
+                stream += chunk
             except Exception:
                 break
-        return stream
+        return stream.decode("utf8")
 
     def newaddress(self):
         # Taproot signatures are a fixed length which improves

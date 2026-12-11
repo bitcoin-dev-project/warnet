@@ -36,7 +36,6 @@ from .constants import (
 )
 from .control import _logs, _run
 from .k8s import (
-    get_default_namespace,
     get_default_namespace_or,
     get_mission,
     get_namespaces_by_type,
@@ -174,7 +173,7 @@ def _deploy(directory, debug, namespace, to_all_users, jobs=DEFAULT_DEPLOY_JOBS)
 
         # Start the fork observer process immediately after network process completes
         fork_observer_process = Process(
-            target=quiet_on_interrupt, args=(deploy_fork_observer, directory, debug)
+            target=quiet_on_interrupt, args=(deploy_fork_observer, directory, debug, namespace)
         )
         fork_observer_process.start()
         processes.append(fork_observer_process)
@@ -403,26 +402,28 @@ def deploy_ingress(directory: Path, debug: bool):
     return True
 
 
-def deploy_fork_observer(directory: Path, debug: bool) -> bool:
+def deploy_fork_observer(directory: Path, debug: bool, namespace: Optional[str] = None) -> bool:
     network_file_path = directory / NETWORK_FILE
     with network_file_path.open() as f:
         network_file = yaml.load(f, Loader=YAML_LOADER)
 
     # Only start if configured in the network file
-    if not network_file.get("fork_observer", {}).get("enabled", False):
+    fo_config = network_file.get("fork_observer", {})
+    if not fo_config.get("enabled", False):
         return False
 
-    default_namespace = get_default_namespace()
-    namespace = LOGGING_NAMESPACE
-    cmd = f"{HELM_COMMAND} 'fork-observer' {FORK_OBSERVER_CHART} --namespace {namespace} --create-namespace"
+    tank_namespace = get_default_namespace_or(namespace)
+    fo_namespace = LOGGING_NAMESPACE
+    cmd = f"{HELM_COMMAND} 'fork-observer' {FORK_OBSERVER_CHART} --namespace {fo_namespace} --create-namespace"
     if debug:
         cmd += " --debug"
 
-    temp_override_file_path = ""
     override_string = ""
 
     # Add an entry for each node in the graph
     for i, tank in enumerate(get_mission("tank")):
+        if tank.metadata.namespace != tank_namespace:
+            continue
         node_name = tank.metadata.name
         for container in tank.spec.containers:
             if container.name == "bitcoincore":
@@ -435,8 +436,8 @@ def deploy_fork_observer(directory: Path, debug: bool) -> bool:
 [[networks.nodes]]
 id = {i}
 name = "{node_name}"
-description = "{node_name}.{default_namespace}.svc:{int(p2pport)}"
-rpc_host = "{node_name}.{default_namespace}.svc"
+description = "{node_name}.{tank_namespace}.svc:{int(p2pport)}"
+rpc_host = "{node_name}.{tank_namespace}.svc"
 rpc_port = {int(rpcport)}
 rpc_user = "{FORK_OBSERVER_RPC_USER}"
 rpc_password = "{FORK_OBSERVER_RPC_PASSWORD}"
@@ -446,21 +447,29 @@ rpc_password = "{FORK_OBSERVER_RPC_PASSWORD}"
 
     # Create yaml string using multi-line string format
     override_string = override_string.strip()
-    v = {"config": override_string}
-    v["configQueryinterval"] = network_file.get("fork_observer", {}).get("configQueryinterval", 20)
+    interval = fo_config.get("configQueryInterval", fo_config.get("configQueryinterval", 20))
+    v = {
+        "config": override_string,
+        "configQueryInterval": f"query_interval = {interval}",
+    }
     yaml_string = yaml.dump(v, default_style="|", default_flow_style=False)
 
-    # Dump to yaml tempfile
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
-        temp_file.write(yaml_string)
-        temp_override_file_path = Path(temp_file.name)
+    # Dump to yaml tempfile and clean it up after helm completes
+    temp_override_file_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
+            temp_file.write(yaml_string)
+            temp_override_file_path = Path(temp_file.name)
 
-    cmd = f"{cmd} -f {temp_override_file_path}"
+        cmd = f"{cmd} -f {temp_override_file_path}"
 
-    if not stream_command(cmd):
-        click.echo(f"Failed to run Helm command: {cmd}")
-        return False
-    return True
+        if not stream_command(cmd):
+            click.echo(f"Failed to run Helm command: {cmd}")
+            return False
+        return True
+    finally:
+        if temp_override_file_path and temp_override_file_path.exists():
+            temp_override_file_path.unlink()
 
 
 def deploy_network(

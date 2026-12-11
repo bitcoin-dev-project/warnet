@@ -127,7 +127,7 @@ def get_default_namespace() -> str:
         kubectl_namespace = run_command(command)
     except Exception as e:
         print(e)
-        if str(e).find("command not found"):
+        if "command not found" in str(e):
             print(
                 "It looks like kubectl is not installed. Please install it to continue: "
                 "https://kubernetes.io/docs/tasks/tools/"
@@ -159,10 +159,11 @@ def snapshot_bitcoin_datadir(
         # wallets.
         #
         # TODO: never snapshot bitcoin.conf, as this is managed by the helm config
+        datadir = "/root/.bitcoin" if chain == "main" else f"/root/.bitcoin/{chain}"
         if filters:
             find_command = [
                 "find",
-                f"/root/.bitcoin/{chain}",
+                datadir,
                 "(",
                 "-type",
                 "f",
@@ -179,7 +180,7 @@ def snapshot_bitcoin_datadir(
             find_command.append(")")
         else:
             # If no filters, get everything in the Bitcoin directory (TODO: exclude bitcoin.conf)
-            find_command = ["find", f"/root/.bitcoin/{chain}"]
+            find_command = ["find", datadir]
 
         resp = stream(
             sclient.connect_get_namespaced_pod_exec,
@@ -205,10 +206,8 @@ def snapshot_bitcoin_datadir(
         if not file_list:
             print("No matching files or directories found.")
             return
-        tar_command = ["tar", "-czf", "/tmp/bitcoin_data.tar.gz", "-C", f"/root/.bitcoin/{chain}"]
-        tar_command.extend(
-            [os.path.relpath(f, f"/root/.bitcoin/{chain}") for f in file_list if f.strip()]
-        )
+        tar_command = ["tar", "-czf", "/tmp/bitcoin_data.tar.gz", "-C", datadir]
+        tar_command.extend([os.path.relpath(f, datadir) for f in file_list if f.strip()])
         resp = stream(
             sclient.connect_get_namespaced_pod_exec,
             pod_name,
@@ -248,7 +247,12 @@ def snapshot_bitcoin_datadir(
         )
 
         print("To untar and repopulate the directory, use the following command:")
-        print(f"tar -xzf {local_file_path} -C /path/to/destination/.bitcoin/{chain}")
+        target_hint = (
+            "/path/to/destination/.bitcoin"
+            if chain == "main"
+            else f"/path/to/destination/.bitcoin/{chain}"
+        )
+        print(f"tar -xzf {local_file_path} -C {target_hint}")
 
     except Exception as e:
         print(f"An error occurred: {str(e)}")
@@ -591,12 +595,15 @@ def open_kubeconfig(kubeconfig_path: str) -> dict:
 
 def write_kubeconfig(kube_config: dict, kubeconfig_path: str) -> None:
     dir_name = os.path.dirname(kubeconfig_path)
+    temp_file_path = None
     try:
         with tempfile.NamedTemporaryFile("w", dir=dir_name, delete=False) as temp_file:
+            temp_file_path = temp_file.name
             yaml.safe_dump(kube_config, temp_file)
-        os.replace(temp_file.name, kubeconfig_path)
+        os.replace(temp_file_path, kubeconfig_path)
     except Exception as e:
-        os.remove(temp_file.name)
+        if temp_file_path and os.path.exists(temp_file_path):
+            os.remove(temp_file_path)
         raise K8sError(f"Error writing kubeconfig: {kubeconfig_path}") from e
 
 
@@ -627,6 +634,7 @@ def download(
         stdout=True,
         tty=False,
         _preload_content=False,
+        binary=True,
     )
 
     tar_file = target_folder.with_suffix(".tar")
@@ -634,9 +642,11 @@ def download(
         while resp.is_open():
             resp.update(timeout=1)
             if resp.peek_stdout():
-                f.write(resp.read_stdout().encode("utf-8"))
+                chunk = resp.read_stdout()
+                f.write(chunk if isinstance(chunk, bytes) else chunk.encode("utf-8"))
             if resp.peek_stderr():
-                print(resp.read_stderr())
+                err = resp.read_stderr()
+                print(err.decode("utf-8", errors="replace") if isinstance(err, bytes) else err)
         resp.close()
 
     with tarfile.open(tar_file, "r") as tar:
