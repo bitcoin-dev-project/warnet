@@ -56,7 +56,8 @@ class TestLatentBugFixes(unittest.TestCase):
                 patch.object(deploy, "get_mission", return_value=[fake_tank]),
                 patch.object(deploy, "stream_command", side_effect=fake_stream),
             ):
-                deploy.deploy_fork_observer(tmp, debug=False, namespace="custom-ns")
+                cfg = deploy.NetworkConfig.load(tmp)
+                deploy.deploy_fork_observer(cfg, debug=False, namespace="custom-ns")
 
             self.assertIn("configQueryInterval", captured["content"])
             self.assertIn("query_interval = 42", captured["content"]["configQueryInterval"])
