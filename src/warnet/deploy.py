@@ -1,6 +1,5 @@
 import functools
 import json
-import subprocess
 import sys
 import tempfile
 import threading
@@ -617,27 +616,3 @@ def deploy_single_namespace(namespace, defaults_file_path: Path):
     finally:
         if temp_override_file_path:
             Path(temp_override_file_path).unlink()
-
-
-def is_windows():
-    return sys.platform.startswith("win")
-
-
-def run_detached_process(command):
-    if is_windows():
-        # For Windows, use CREATE_NEW_PROCESS_GROUP and DETACHED_PROCESS
-        subprocess.Popen(
-            command,
-            shell=True,
-            stdin=None,
-            stdout=None,
-            stderr=None,
-            close_fds=True,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS,
-        )
-    else:
-        # For Unix-like systems, use nohup and redirect output
-        command = f"nohup {command} > /dev/null 2>&1 &"
-        subprocess.Popen(command, shell=True, stdin=None, stdout=None, stderr=None, close_fds=True)
-
-    print(f"Started detached process: {command}")

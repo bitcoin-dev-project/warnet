@@ -69,11 +69,10 @@ DEFAULTS_NAMESPACE_FILE = "namespace-defaults.yaml"
 
 # Helm charts
 BITCOIN_CHART_LOCATION = str(CHARTS_DIR.joinpath("bitcoincore"))
-FORK_OBSERVER_CHART = str(CHARTS_DIR.joinpath("fork-observer"))
 COMMANDER_CHART = str(CHARTS_DIR.joinpath("commander"))
 NAMESPACES_CHART_LOCATION = CHARTS_DIR.joinpath("namespaces")
-FORK_OBSERVER_CHART = str(files("resources.charts").joinpath("fork-observer"))
-CADDY_CHART = str(files("resources.charts").joinpath("caddy"))
+FORK_OBSERVER_CHART = str(CHARTS_DIR.joinpath("fork-observer"))
+CADDY_CHART = str(CHARTS_DIR.joinpath("caddy"))
 CADDY_INGRESS_NAME = "caddy-ingress"
 
 DEFAULT_NAMESPACES = Path("two_namespaces_two_users")
@@ -81,50 +80,6 @@ DEFAULT_NAMESPACES = Path("two_namespaces_two_users")
 # Kubeconfig related stuffs
 KUBECONFIG = os.environ.get("KUBECONFIG", os.path.expanduser("~/.kube/config"))
 KUBECONFIG_UNDO = KUBECONFIG + "_warnet_undo"
-
-# TODO: all of this logging stuff should be a helm chart
-LOGGING_CONFIG = {
-    "version": 1,
-    "disable_existing_loggers": False,
-    "formatters": {
-        "simple": {
-            "format": "%(asctime)s | %(levelname)-7s | %(name)-8s | %(message)s",
-            "datefmt": "%Y-%m-%d %H:%M:%S",
-        },
-        "detailed": {
-            "format": "%(asctime)s | %(levelname)-7s | [%(module)21s:%(lineno)4d] | %(message)s",
-            "datefmt": "%Y-%m-%d %H:%M:%S",
-        },
-    },
-    "handlers": {
-        "stdout": {
-            "class": "logging.StreamHandler",
-            "level": "DEBUG",
-            "formatter": "simple",
-            "stream": "ext://sys.stdout",
-        },
-        "stderr": {
-            "class": "logging.StreamHandler",
-            "level": "WARNING",
-            "formatter": "simple",
-            "stream": "ext://sys.stderr",
-        },
-        "file": {
-            "class": "logging.handlers.RotatingFileHandler",
-            "level": "DEBUG",
-            "formatter": "detailed",
-            "filename": "warnet.log",
-            "maxBytes": 16000000,
-            "backupCount": 3,
-        },
-    },
-    "loggers": {
-        "root": {"level": "DEBUG", "handlers": ["stdout", "stderr", "file"]},
-        "urllib3.connectionpool": {"level": "WARNING", "propagate": 1},
-        "kubernetes.client.rest": {"level": "WARNING", "propagate": 1},
-        "werkzeug": {"level": "WARNING", "propagate": 1},
-    },
-}
 
 LOGGING_CRD_COMMANDS = [
     "helm repo add prometheus-community https://prometheus-community.github.io/helm-charts",

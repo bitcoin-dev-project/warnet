@@ -19,7 +19,6 @@ from kubernetes.client.models import (
     V1PodList,
 )
 from kubernetes.client.rest import ApiException
-from kubernetes.dynamic import DynamicClient
 from kubernetes.stream import stream
 
 from .constants import (
@@ -40,11 +39,6 @@ class K8sError(Exception):
 def get_static_client() -> CoreV1Api:
     config.load_kube_config(config_file=KUBECONFIG)
     return client.CoreV1Api()
-
-
-def get_dynamic_client() -> DynamicClient:
-    config.load_kube_config(config_file=KUBECONFIG)
-    return DynamicClient(client.ApiClient())
 
 
 def get_pods() -> list[V1Pod]:
@@ -91,78 +85,11 @@ def get_pod_exit_status(pod_name, namespace: Optional[str] = None):
         return None
 
 
-def get_channels(namespace: Optional[str] = None) -> any:
-    namespace = get_default_namespace_or(namespace)
-    sclient = get_static_client()
-    config_maps = sclient.list_namespaced_config_map(
-        namespace=namespace, label_selector="channels=true"
-    )
-    channels = []
-    for cm in config_maps.items:
-        channel_jsons = json.loads(cm.data["channels"])
-        for channel_json in channel_jsons:
-            channel_json["source"] = cm.data["source"]
-            channels.append(channel_json)
-    return channels
-
-
 def get_persistent_volume_claims(namespace: Optional[str] = None) -> any:
     namespace = get_default_namespace_or(namespace)
     sclient = get_static_client()
     pvcs = sclient.list_namespaced_persistent_volume_claim(namespace=namespace)
     return pvcs.items
-
-
-def create_kubernetes_object(
-    kind: str, metadata: dict[str, any], spec: dict[str, any] = None
-) -> dict[str, any]:
-    metadata["namespace"] = get_default_namespace()
-    obj = {
-        "apiVersion": "v1",
-        "kind": kind,
-        "metadata": metadata,
-    }
-    if spec is not None:
-        obj["spec"] = spec
-    return obj
-
-
-def set_kubectl_context(namespace: str) -> bool:
-    """
-    Set the default kubectl context to the specified namespace.
-    """
-    command = f"kubectl config set-context --current --namespace={namespace}"
-    result = stream_command(command)
-    if result:
-        print(f"Kubectl context set to namespace: {namespace}")
-    else:
-        print(f"Failed to set kubectl context to namespace: {namespace}")
-    return result
-
-
-def apply_kubernetes_yaml(yaml_file: str) -> bool:
-    command = f"kubectl apply -f {yaml_file}"
-    return stream_command(command)
-
-
-def apply_kubernetes_yaml_obj(yaml_obj: str) -> None:
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as temp_file:
-        yaml.dump(yaml_obj, temp_file)
-        temp_file_path = temp_file.name
-
-    try:
-        apply_kubernetes_yaml(temp_file_path)
-    finally:
-        Path(temp_file_path).unlink()
-
-
-def delete_namespace(namespace: str) -> bool:
-    sclient = get_static_client()
-    sclient.sclient.delete_namespace(
-        name=namespace,
-        body=V1DeleteOptions,
-    )
-    print(f"Deleted namespace {namespace}")
 
 
 def delete_pod(pod_name: str, namespace: Optional[str] = None):
