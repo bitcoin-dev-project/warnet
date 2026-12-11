@@ -32,6 +32,27 @@ jobs:
           version: "0.16.5"
           args: "format --check --diff"
 
+  unit-tests:
+    needs: [ruff]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "latest"
+          enable-cache: true
+      - name: "Set up Python"
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: "pyproject.toml"
+      - name: Install project
+        run: uv sync --all-extras --dev
+      - name: Run unit tests
+        run: |
+          source .venv/bin/activate
+          python3 -m unittest test/unit_test.py -v
+
   test:
     needs: [ruff]
     runs-on: ubuntu-latest
