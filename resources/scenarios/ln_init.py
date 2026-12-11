@@ -220,6 +220,19 @@ def wait_for_phase(log, options, phase, threads, progress, names, total, stop, o
     all(thread.join() is None for thread in threads)
 
 
+def run_in_threads(target, items, interval: float = 0.0) -> None:
+    """Start one thread per item (optionally staggered by interval) and wait for all."""
+    threads = []
+    for item in items:
+        thread = threading.Thread(target=target, args=(item,))
+        if interval:
+            sleep(interval)
+        thread.start()
+        threads.append(thread)
+    for thread in threads:
+        thread.join()
+
+
 class LNInit(Commander):
     def set_test_params(self):
         self.num_nodes = None
@@ -250,73 +263,23 @@ class LNInit(Commander):
             help="Select one tank by name as the blockchain miner",
         )
 
-    def run_test(self):
-        # Exceptions in worker threads are only printed, collect them so
-        # ln_init fails instead of reporting success.
-        thread_errors = []
-
-        def excepthook(args):
-            thread_errors.append(args.exc_value)
-            threading.__excepthook__(args)
-
-        threading.excepthook = excepthook
-
-        ##
-        # L1 P2P
-        ##
-        self.log.info("Waiting for L1 p2p network connections...")
-        self.wait_for_tanks_connected()
-
-        ##
-        # MINER
-        ##
+    def _select_miner(self):
         self.log.info("Setting up miner...")
         if self.options.miner:
             self.log.info(f"Parsed 'miner' argument: {self.options.miner}")
-            mining_tank = self.tanks[self.options.miner]
-        elif "miner" in self.tanks:
-            # or choose the tank with the right name
+            return self.tanks[self.options.miner]
+        if "miner" in self.tanks:
             self.log.info("Found tank named 'miner'")
-            mining_tank = self.tanks["miner"]
-        else:
-            mining_tank = self.nodes[0]
-            self.log.info(f"Using tank {mining_tank.tank} as miner")
+            return self.tanks["miner"]
+        mining_tank = self.nodes[0]
+        self.log.info(f"Using tank {mining_tank.tank} as miner")
+        return mining_tank
 
-        miner = self.ensure_miner(mining_tank)
-        miner_addr = miner.getnewaddress()
-
-        def gen(n):
-            # Take all the time you need to generate those blocks
-            mining_tank.rpc_timeout = 6000
-            return self.generatetoaddress(mining_tank, n, miner_addr, sync_fun=self.no_op)
-
-        ##
-        # Run only once per network, do this after p2p connections
-        # so everyone is on the same chain if there is a restart
-        # with inconsistent persistence.
-        ##
-        if mining_tank.getblockcount() > 0:
-            self.log.info("Chain already exists, exiting")
-            return
-
-        impls = {name: ln.impl for name, ln in self.lns.items()}
-        problems = pending_channel_problems(self.channels, impls)
-        if problems:
-            raise Exception(
-                "Channels that would be refused, move them to later blocks "
-                "(warnet import-network does):\n  " + "\n  ".join(problems)
-            )
-
-        self.log.info("Locking out of IBD...")
-        gen(1)
-
-        ##
-        # WALLET ADDRESSES
-        ##
+    def _fetch_ln_addresses(self) -> dict:
         self.log.info("Getting LN wallet addresses...")
         ln_addrs = {}
 
-        def get_ln_addr(self, ln):
+        def get_ln_addr(ln):
             while True:
                 try:
                     address = ln.newaddress()
@@ -329,32 +292,14 @@ class LNInit(Commander):
                     )
                     sleep(5)
 
-        addr_threads = [
-            threading.Thread(target=get_ln_addr, args=(self, ln)) for ln in self.lns.values()
-        ]
-        for thread in addr_threads:
-            thread.start()
-
-        all(thread.join() is None for thread in addr_threads)
+        run_in_threads(get_ln_addr, self.lns.values())
         self.log.info(f"Got {len(ln_addrs)} addresses from {len(self.lns)} LN nodes")
+        return ln_addrs
 
-        ##
-        # FUNDS
-        ##
-        self.log.info("Funding LN wallets...")
-        # One past block generated already to lock out IBD
-        # One next block to consolidate the miner's coins
-        # One next block to confirm the distributed coins
-        # Then the channel open TXs go in the expected block height
-        gen(CHANNEL_OPEN_START_HEIGHT - 4)
-        funding = plan_funding(self.channels, impls)
-        channel_openers = list(dict.fromkeys(name for name, _, _ in funding))
-
-        distribute_funds(miner, gen, ln_addrs, funding, self.log)
-
+    def _confirm_ln_balances(self, channel_openers: list[str]) -> None:
         self.log.info("Waiting for funds to be spendable by channel-openers")
 
-        def confirm_ln_balance(self, ln_name):
+        def confirm_ln_balance(ln_name):
             ln = self.lns[ln_name]
             while True:
                 try:
@@ -363,32 +308,22 @@ class LNInit(Commander):
                     if bal > 0 or ln.impl != "ldk":
                         self.log.info(f"LN node {ln_name} confirmed funds")
                         break
-                    else:
-                        self.log.info(f"Got 0 balance from {ln_name} retrying in 5 seconds...")
-                        sleep(5)
+                    self.log.info(f"Got 0 balance from {ln_name} retrying in 5 seconds...")
+                    sleep(5)
                 except Exception as e:
                     self.log.info(
                         f"Couldn't get balance from {ln_name} because {e}, retrying in 5 seconds..."
                     )
                     sleep(5)
 
-        fund_threads = [
-            threading.Thread(target=confirm_ln_balance, args=(self, ln_name))
-            for ln_name in channel_openers
-        ]
-        for thread in fund_threads:
-            thread.start()
-
-        all(thread.join() is None for thread in fund_threads)
+        run_in_threads(confirm_ln_balance, channel_openers)
         self.log.info("All channel-opening LN nodes are funded")
 
-        ##
-        # URIs
-        ##
+    def _fetch_ln_uris(self) -> dict:
         self.log.info("Getting URIs for all LN nodes...")
         ln_uris = {}
 
-        def get_ln_uri(self, ln):
+        def get_ln_uri(ln):
             while True:
                 try:
                     uri = ln.uri()
@@ -401,20 +336,12 @@ class LNInit(Commander):
                     )
                     sleep(5)
 
-        uri_threads = [
-            threading.Thread(target=get_ln_uri, args=(self, ln)) for ln in self.lns.values()
-        ]
-        for thread in uri_threads:
-            thread.start()
-
-        all(thread.join() is None for thread in uri_threads)
+        run_in_threads(get_ln_uri, self.lns.values())
         self.log.info("Got URIs from all LN nodes")
+        return ln_uris
 
-        ##
-        # P2P CONNECTIONS
-        ##
+    def _connect_ln_peers(self, ln_uris: dict) -> None:
         self.log.info("Adding p2p connections to LN nodes...")
-        # (source: LND, target_uri: str) tuples of LND instances
         connections = []
         # Cycle graph through all LN nodes
         nodes = list(self.lns.values())
@@ -426,11 +353,10 @@ class LNInit(Commander):
         for ch in self.channels:
             src = self.lns[ch["source"]]
             tgt = self.lns[ch["target"]]
-            # Avoid duplicates and reciprocals
             if (src, tgt) not in connections and (tgt, src) not in connections:
                 connections.append((src, tgt))
 
-        def connect_ln(self, pair):
+        def connect_ln(pair):
             while True:
                 try:
                     res = pair[0].connect(ln_uris[pair[1].name])
@@ -456,39 +382,83 @@ class LNInit(Commander):
                     )
                     sleep(5)
 
-        p2p_threads = [
-            threading.Thread(target=connect_ln, args=(self, pair)) for pair in connections
-        ]
-        for thread in p2p_threads:
-            sleep(CONNECT_INTERVAL)
-            thread.start()
-
-        all(thread.join() is None for thread in p2p_threads)
+        run_in_threads(connect_ln, connections, interval=CONNECT_INTERVAL)
         self.log.info("Established all LN p2p connections")
 
-        ##
-        # CHANNELS
-        ##
+    def _open_single_channel(self, ch: dict, fee_rate: int, ln_uris: dict, open_lock) -> None:
+        src = self.lns[ch["source"]]
+        tgt_uri = ln_uris[ch["target"]]
+        tgt_pk, _ = tgt_uri.split("@")
+        log = f"  {ch['source']} -> {ch['target']}\n  {ch['id']} fee: {fee_rate}"
+        refused_since = None
+        failing_since = None
+        concurrent_since = None
+        while True:
+            self.log.info(f"Sending channel open:\n{log}")
+            try:
+                with open_lock(ch):
+                    res = src.channel(
+                        pk=tgt_pk,
+                        capacity=ch["capacity"],
+                        push_amt=ch["push_amt"],
+                        fee_rate=fee_rate,
+                        utxo=ch.get("funding_utxo"),
+                    )
+                ch["txid"] = res["txid"]
+                ch["outpoint"] = res["outpoint"]
+                self.log.info(f"Channel open success:\n{log}\n  outpoint: {res['outpoint']}")
+                break
+            except ChannelOpenStuck:
+                # The channel exists, opening it again would add another
+                raise
+            except Exception as e:
+                if any(error in str(e).lower() for error in PENDING_LIMIT_ERRORS):
+                    refused_since = refused_since or time()
+                    if time() - refused_since > OPEN_REFUSED_TIMEOUT:
+                        raise Exception(
+                            f"{ch['target']} refused channel {ch['id']} from "
+                            f"{ch['source']} for {OPEN_REFUSED_TIMEOUT} seconds: {e}. "
+                            "It has too many pending channels, and ln_init can't "
+                            "mine the block without this channel. Re-import the "
+                            "network to spread its channels over more blocks."
+                        ) from e
+                else:
+                    refused_since = None
+                failing_since = failing_since or time()
+                if time() - failing_since > OPEN_FAILING_TIMEOUT:
+                    raise Exception(
+                        f"Channel {ch['id']} {ch['source']} -> {ch['target']} failed "
+                        f"for {OPEN_FAILING_TIMEOUT} seconds, last error: {e}"
+                    ) from e
+                self.log.info(f"Couldn't open channel:\n{log}\n  {e}\n  Retrying in 5 seconds...")
+                sleep(5)
+                if "concurrent request rejected" in str(e):
+                    concurrent_since = concurrent_since or time()
+                else:
+                    concurrent_since = None
+                if any(error in str(e) for error in OPEN_ABANDONED_ERRORS) or (
+                    concurrent_since and time() - concurrent_since > 60
+                ):
+                    concurrent_since = None
+                    try:
+                        src.disconnect(tgt_pk)
+                    except Exception as e:
+                        self.log.info(f"Couldn't disconnect {ch['source']} -> {ch['target']}: {e}")
+                try:
+                    src.connect(tgt_uri)
+                except Exception as e:
+                    self.log.info(f"Couldn't reconnect {ch['source']} -> {ch['target']}: {e}")
+
+    def _open_all_channels(self, ln_uris: dict, mining_tank, gen, thread_errors: list) -> None:
         self.log.info("Opening lightning channels...")
-        # Sort the channels by assigned block and index
-        # so their channel ids are deterministic
-        ch_by_block = {}
+        ch_by_block = defaultdict(list)
         for ch in self.channels:
             if "id" not in ch or "block" not in ch["id"]:
                 raise Exception(f"LN Channel {ch} not found")
-            block = ch["id"]["block"]
-            if block not in ch_by_block:
-                ch_by_block[block] = [ch]
-            else:
-                ch_by_block[block].append(ch)
-        blocks = list(ch_by_block.keys())
-        blocks = sorted(blocks)
-        # Send one open at a time between two nodes: CLN refuses a second open
-        # from a peer with "Multiple simultaneous opens not supported" and eclair
-        # rejects it as concurrent. Send eclair nodes one open at a time from any
-        # peer: eclair's rate limiter for incoming opens loses the answer to one
-        # of two opens from different peers it handles at once, and that peer's
-        # opens are then rejected as concurrent until eclair restarts.
+            ch_by_block[ch["id"]["block"]].append(ch)
+
+        # Send one open at a time between two nodes (CLN/eclair refuse simultaneous opens),
+        # and serialize all incoming opens to an eclair node across peers.
         open_locks = defaultdict(threading.Lock)
         open_locks_lock = threading.Lock()
 
@@ -499,8 +469,7 @@ class LNInit(Commander):
             with open_locks_lock:
                 return open_locks[key]
 
-        for target_block in blocks:
-            # First make sure the target block is the next block
+        for target_block in sorted(ch_by_block):
             current_height = self.nodes[0].getblockcount()
             need = target_block - current_height
             if need < 1:
@@ -508,126 +477,37 @@ class LNInit(Commander):
             if need > 1:
                 gen(need - 1)
 
-            def open_channel(self, ch, fee_rate):
-                src = self.lns[ch["source"]]
-                tgt_uri = ln_uris[ch["target"]]
-                tgt_pk, _ = tgt_uri.split("@")
-                log = f"  {ch['source']} -> {ch['target']}\n  {ch['id']} fee: {fee_rate}"
-                # When the target started refusing because of its pending channels
-                refused_since = None
-                # When the open started failing
-                failing_since = None
-                # When the target started rejecting it as concurrent with another open
-                concurrent_since = None
-                while True:
-                    self.log.info(f"Sending channel open:\n{log}")
-                    try:
-                        with open_lock(ch):
-                            res = src.channel(
-                                pk=tgt_pk,
-                                capacity=ch["capacity"],
-                                push_amt=ch["push_amt"],
-                                fee_rate=fee_rate,
-                                utxo=ch.get("funding_utxo"),
-                            )
-                        ch["txid"] = res["txid"]
-                        ch["outpoint"] = res["outpoint"]
-                        self.log.info(
-                            f"Channel open success:\n{log}\n  outpoint: {res['outpoint']}"
-                        )
-                        break
-                    except ChannelOpenStuck:
-                        # The channel exists, opening it again would add another
-                        raise
-                    except Exception as e:
-                        if any(error in str(e).lower() for error in PENDING_LIMIT_ERRORS):
-                            refused_since = refused_since or time()
-                            if time() - refused_since > OPEN_REFUSED_TIMEOUT:
-                                raise Exception(
-                                    f"{ch['target']} refused channel {ch['id']} from "
-                                    f"{ch['source']} for {OPEN_REFUSED_TIMEOUT} seconds: {e}. "
-                                    "It has too many pending channels, and ln_init can't "
-                                    "mine the block without this channel. Re-import the "
-                                    "network to spread its channels over more blocks."
-                                ) from e
-                        else:
-                            refused_since = None
-                        failing_since = failing_since or time()
-                        if time() - failing_since > OPEN_FAILING_TIMEOUT:
-                            raise Exception(
-                                f"Channel {ch['id']} {ch['source']} -> {ch['target']} failed "
-                                f"for {OPEN_FAILING_TIMEOUT} seconds, last error: {e}"
-                            ) from e
-                        self.log.info(
-                            f"Couldn't open channel:\n{log}\n  {e}\n  Retrying in 5 seconds..."
-                        )
-                        sleep(5)
-                        # An open the peers never finished blocks the next ones:
-                        # - An open that timed out (e.g. the peer never answered) keeps
-                        #   its funding UTXO reserved by CLN or locked by LND, retries
-                        #   fail with "already reserved" or "locked by another subsystem".
-                        # - eclair handles one incoming open per peer at a time and
-                        #   rejects others as concurrent while one is in progress, give
-                        #   it a minute.
-                        # Disconnecting aborts the negotiation.
-                        if "concurrent request rejected" in str(e):
-                            concurrent_since = concurrent_since or time()
-                        else:
-                            concurrent_since = None
-                        if any(error in str(e) for error in OPEN_ABANDONED_ERRORS) or (
-                            concurrent_since and time() - concurrent_since > 60
-                        ):
-                            concurrent_since = None
-                            try:
-                                src.disconnect(tgt_pk)
-                            except Exception as e:
-                                self.log.info(
-                                    f"Couldn't disconnect {ch['source']} -> {ch['target']}: {e}"
-                                )
-                        # The peers may have been disconnected, e.g. by a restart. Peers
-                        # don't reconnect to nodes they didn't dial themselves.
-                        try:
-                            src.connect(tgt_uri)
-                        except Exception as e:
-                            self.log.info(
-                                f"Couldn't reconnect {ch['source']} -> {ch['target']}: {e}"
-                            )
-
             channels = sorted(ch_by_block[target_block], key=lambda ch: ch["id"]["index"])
             if len(channels) > CHANNEL_OPENS_PER_BLOCK:
                 raise Exception(
                     f"Too many channels in block {target_block}: {len(channels)} / Maximum: {CHANNEL_OPENS_PER_BLOCK}"
                 )
 
-            # LDK funds channels with unconfirmed change from its earlier opens, and
-            # a child transaction can't be mined ahead of its parent. Open each LDK
-            # node's channels one at a time in index order, so a parent always has
-            # a lower index (higher rank below) than its children.
-            def open_channels_in_order(self, chs, fee_rate):
+            def open_channels_in_order(chs):
                 for ch in chs:
-                    open_channel(self, ch, fee_rate)
+                    self._open_single_channel(ch, CHANNEL_OPEN_FEE_RATE, ln_uris, open_lock)
 
-            index = 0
-            ldk_opens = {}
+            ldk_opens = defaultdict(list)
             ch_threads = []
-            for ch in channels:
-                index += 1  # noqa
+            for index, ch in enumerate(channels, start=1):
                 assert index == ch["id"]["index"], "Channel ID indexes are not consecutive"
                 if self.lns[ch["source"]].impl == "ldk":
-                    ldk_opens.setdefault(ch["source"], []).append(ch)
+                    ldk_opens[ch["source"]].append(ch)
                     continue
-                t = threading.Thread(target=open_channel, args=(self, ch, CHANNEL_OPEN_FEE_RATE))
+                t = threading.Thread(
+                    target=self._open_single_channel,
+                    args=(ch, CHANNEL_OPEN_FEE_RATE, ln_uris, open_lock),
+                )
                 sleep(THREAD_START_INTERVAL)
                 t.start()
                 ch_threads.append(t)
             for chs in ldk_opens.values():
-                t = threading.Thread(
-                    target=open_channels_in_order, args=(self, chs, CHANNEL_OPEN_FEE_RATE)
-                )
+                t = threading.Thread(target=open_channels_in_order, args=(chs,))
                 t.start()
                 ch_threads.append(t)
 
-            all(thread.join() is None for thread in ch_threads)
+            for thread in ch_threads:
+                thread.join()
             if thread_errors:
                 raise Exception(
                     f"Couldn't open the channels of block {target_block}: {thread_errors}"
@@ -635,9 +515,6 @@ class LNInit(Commander):
             for ch in channels:
                 if ch["outpoint"][-2:] != ":0":
                     if self.lns[ch["source"]].impl in ("eclair", "ldk"):
-                        # Eclair funds channels from its Bitcoin Core wallet and
-                        # LDK from its BDK wallet, both randomize the position
-                        # of the change output.
                         self.log.warning(f"Channel open outpoint not tx output index 0\n  {ch}")
                         continue
                     self.log.error(f"Channel open outpoint not tx output index 0\n  {ch}")
@@ -650,10 +527,6 @@ class LNInit(Commander):
                 ),
                 timeout=500,
             )
-            # Place the funding transactions in channel index order by making the
-            # miner rank them at decreasing fee rates, regardless of what they
-            # paid. Implementations don't all pay exactly the fee rate they are
-            # asked for, e.g. CLN over-estimates the size of its transaction.
             for ch in channels:
                 entry = mining_tank.getmempoolentry(ch["txid"])
                 paid = round(entry["fees"]["base"] * COIN)
@@ -681,19 +554,17 @@ class LNInit(Commander):
         gen(5)
         self.log.info(f"Confirmed {len(self.channels)} total channel opens")
 
-        # Eclair only syncs gossip from the (at most 5) channel peers with the
-        # largest capacity. It syncs with query_short_channel_ids, which LDK
-        # doesn't answer, and asks for no backlog of older gossip. An eclair
-        # node without channels to other implementations only receives gossip
-        # broadcast after it connected, so it may never learn the complete graph.
+    def _gossip_participating_nodes(self) -> list:
+        # Eclair only syncs gossip from its top-5 capacity channel peers using
+        # query_short_channel_ids, which LDK doesn't answer.
         def syncs_gossip(ln):
             if ln.impl != "eclair":
                 return True
-            peers = []
-            for ch in self.channels:
-                if ln.name in (ch["source"], ch["target"]):
-                    peer = ch["target"] if ch["source"] == ln.name else ch["source"]
-                    peers.append((ch["capacity"], peer))
+            peers = [
+                (ch["capacity"], ch["target"] if ch["source"] == ln.name else ch["source"])
+                for ch in self.channels
+                if ln.name in (ch["source"], ch["target"])
+            ]
             sync_peers = sorted(peers, reverse=True)[:5]
             return any(self.lns[peer].impl != "ldk" for _, peer in sync_peers)
 
@@ -704,17 +575,16 @@ class LNInit(Commander):
                     f"Not checking graph of eclair node {ln.name} without channels "
                     "to a node it can sync gossip from (any but LDK)"
                 )
+        return gossip_lns
 
+    def _wait_for_channel_gossip(self, gossip_lns: list, ln_uris: dict) -> None:
         self.log.info("Waiting for channel announcement gossip...")
-
-        # Channel count in each node's graph, to detect when gossip stalls
         graph_counts = {}
-        # (short channel id, direction) of every channel_update any node has
         known_directions = set()
         directions_lock = threading.Lock()
         gossip_stop = threading.Event()
 
-        def ln_all_chs(self, ln):
+        def ln_all_chs(ln):
             expected = len(self.channels)
             actual = 0
             while actual != expected and not gossip_stop.is_set():
@@ -723,7 +593,6 @@ class LNInit(Commander):
                     if directions is None:
                         actual = len(ln.graph()["edges"])
                     else:
-                        # Only count channels with the updates of both directions
                         scids = Counter(scid for scid, _ in directions)
                         actual = sum(count == 2 for count in scids.values())
                         with directions_lock:
@@ -732,41 +601,30 @@ class LNInit(Commander):
                     if actual == expected:
                         self.log.info(f"LN {ln.name} has graph with all {expected} channels")
                         break
-                    else:
-                        self.log.info(
-                            f"LN {ln.name} graph is incomplete - {actual} of {expected} channels, checking again in 5 seconds..."
-                        )
-                        sleep(5)
+                    self.log.info(
+                        f"LN {ln.name} graph is incomplete - {actual} of {expected} channels, checking again in 5 seconds..."
+                    )
+                    sleep(5)
                 except Exception as e:
                     self.log.info(
                         f"Couldn't check graph from {ln.name} because {e}, retrying in 5 seconds..."
                     )
                     sleep(5)
 
-        ch_ann_threads = [threading.Thread(target=ln_all_chs, args=(self, ln)) for ln in gossip_lns]
-        for thread in ch_ann_threads:
+        ch_ann_threads = []
+        for ln in gossip_lns:
+            t = threading.Thread(target=ln_all_chs, args=(ln,))
             sleep(THREAD_START_INTERVAL)
-            thread.start()
+            t.start()
+            ch_ann_threads.append(t)
 
-        # When gossip stalls, reconnect the peers of channels that may be stuck:
-        # - Channels no node has announced: their peers can wait for each other's
-        #   channel_ready or announcement_signatures forever, e.g. CLN waiting for
-        #   LND's channel_reestablish. A new connection makes both resend them.
-        # - Channels whose LDK side update no node has: LDK sometimes never sends
-        #   it, it does on reconnection.
-        # - Incomplete eclair nodes: eclair only runs a full gossip sync with a
-        #   channel peer on connection.
-        # Only reconnect those, every reconnection disrupts the gossip of both nodes.
-        # CLN doesn't fetch gossip it missed again, copy it from a complete CLN node.
         uris_by_pubkey = {uri.split("@")[0]: uri for uri in ln_uris.values()}
         pubkeys = {name: uri.split("@")[0] for name, uri in ln_uris.items()}
 
         def stuck_channel_peers():
-            """{LN node: peers} to reconnect, see above"""
             peers = defaultdict(set)
             with directions_lock:
                 known = set(known_directions)
-            # Without LND or CLN nodes, nothing is known about announcements
             known_scids = {scid for scid, _ in known}
             for ch in self.channels:
                 scid = f"{ch['id']['block']}x{ch['id']['index']}x{ch['outpoint'].split(':')[1]}"
@@ -799,10 +657,7 @@ class LNInit(Commander):
                 except Exception as e:
                     self.log.warning(f"Couldn't copy gossip from {donor.name} to {ln.name}: {e}")
 
-            copy_threads = [threading.Thread(target=copy, args=(ln,)) for ln in incomplete]
-            for thread in copy_threads:
-                thread.start()
-            all(thread.join() is None for thread in copy_threads)
+            run_in_threads(copy, incomplete)
 
         def repair_gossip(counts):
             stuck = stuck_channel_peers()
@@ -823,7 +678,8 @@ class LNInit(Commander):
                 t = threading.Thread(target=ln.reconnect_channel_peers, args=args)
                 t.start()
                 reconnect_threads.append(t)
-            all(thread.join() is None for thread in reconnect_threads)
+            for thread in reconnect_threads:
+                thread.join()
             copy_cln_gossip(counts)
 
         wait_for_phase(
@@ -839,16 +695,14 @@ class LNInit(Commander):
         )
         self.log.info("LN nodes have the channel graph")
 
-        ##
-        # UPDATE CHANNEL POLICIES
-        ##
+    def _update_channel_policies(self, gossip_lns: list) -> None:
         self.log.info("Updating channel policies...")
 
-        def update_policy(self, ln, outpoint, policy, capacity):
+        def update_policy(task):
+            ln, outpoint, policy, capacity = task
             self.log.info(f"Sending update from {ln.name} for channel with outpoint: {outpoint}")
             txid_hex, output_index = outpoint.split(":")
-            res = None
-            while res is None:
+            while True:
                 try:
                     res = ln.update(txid_hex, policy, capacity, int(output_index))
                     if len(res["failed_updates"]) != 0:
@@ -857,7 +711,6 @@ class LNInit(Commander):
                         )
                         sleep(5)
                         continue
-                    # Expect the max htlc LND applied, it caps it to what the peer allows
                     if res["max_htlc_msat"] < policy["htlc_maximum_msat"]:
                         self.log.info(
                             f"{ln.name} capped max htlc of {outpoint} to {res['max_htlc_msat']} msat"
@@ -870,47 +723,25 @@ class LNInit(Commander):
                     )
                     sleep(5)
 
-        update_threads = []
+        policy_tasks = []
         for ch in self.channels:
             if "source_policy" in ch:
-                ts = threading.Thread(
-                    target=update_policy,
-                    args=(
-                        self,
-                        self.lns[ch["source"]],
-                        ch["outpoint"],
-                        ch["source_policy"],
-                        ch["capacity"],
-                    ),
+                policy_tasks.append(
+                    (self.lns[ch["source"]], ch["outpoint"], ch["source_policy"], ch["capacity"])
                 )
-                sleep(THREAD_START_INTERVAL)
-                ts.start()
-                update_threads.append(ts)
             if "target_policy" in ch:
-                tt = threading.Thread(
-                    target=update_policy,
-                    args=(
-                        self,
-                        self.lns[ch["target"]],
-                        ch["outpoint"],
-                        ch["target_policy"],
-                        ch["capacity"],
-                    ),
+                policy_tasks.append(
+                    (self.lns[ch["target"]], ch["outpoint"], ch["target_policy"], ch["capacity"])
                 )
-                sleep(THREAD_START_INTERVAL)
-                tt.start()
-                update_threads.append(tt)
-        count = len(update_threads)
 
-        all(thread.join() is None for thread in update_threads)
-        self.log.info(f"Sent {count} channel policy updates")
+        run_in_threads(update_policy, policy_tasks, interval=THREAD_START_INTERVAL)
+        self.log.info(f"Sent {len(policy_tasks)} channel policy updates")
 
         self.log.info("Waiting for all channel policy gossip to synchronize...")
 
         def policy_equal(pol1, pol2, capacity):
             return pol1.to_lnd_chanpolicy(capacity) == pol2.to_lnd_chanpolicy(capacity)
 
-        # Only LND reports both channel policies in its graph
         expected_policies = {
             (ch["id"]["block"], ch["id"]["index"]): ch
             for ch in self.channels
@@ -919,7 +750,7 @@ class LNInit(Commander):
         policy_counts = {}
         policy_stop = threading.Event()
 
-        def matching_graph(self, ln):
+        def matching_graph(ln):
             while not policy_stop.is_set():
                 try:
                     actual = ln.graph()["edges"]
@@ -938,19 +769,15 @@ class LNInit(Commander):
                         continue
                     present += 1
                     capacity = expected_ch["capacity"]
-                    # We assert this because it isn't updated as part of policy.
-                    # If this fails we have a bigger issue.
                     assert int(actual_ch["capacity"]) == capacity, (
                         f"LN {ln.name} graph capacity mismatch:\n actual: {actual_ch['capacity']}\n expected: {capacity}"
                     )
                     if not actual_ch.get("node1_policy") or not actual_ch.get("node2_policy"):
                         continue
-                    # policy actual/expected source/target
                     polas = Policy.from_lnd_describegraph(actual_ch["node1_policy"])
                     polat = Policy.from_lnd_describegraph(actual_ch["node2_policy"])
                     poles = Policy(**expected_ch["source_policy"])
                     polet = Policy(**expected_ch["target_policy"])
-                    # Allow policy swap when comparing channels
                     if (
                         policy_equal(polas, poles, capacity)
                         and policy_equal(polat, polet, capacity)
@@ -959,8 +786,6 @@ class LNInit(Commander):
                         and policy_equal(polat, poles, capacity)
                     ):
                         matched += 1
-                # Channels missing from this node's graph were accepted in the
-                # gossip phase, only check the policies of the others
                 policy_counts[ln.name] = matched + len(expected_policies) - present
                 if matched == present:
                     self.log.info(
@@ -974,12 +799,12 @@ class LNInit(Commander):
                 sleep(5)
 
         policy_lns = [ln for ln in gossip_lns if ln.impl == "lnd"]
-        policy_threads = [
-            threading.Thread(target=matching_graph, args=(self, ln)) for ln in policy_lns
-        ]
-        for thread in policy_threads:
+        policy_threads = []
+        for ln in policy_lns:
+            t = threading.Thread(target=matching_graph, args=(ln,))
             sleep(THREAD_START_INTERVAL)
-            thread.start()
+            t.start()
+            policy_threads.append(t)
 
         wait_for_phase(
             self.log,
@@ -991,6 +816,62 @@ class LNInit(Commander):
             len(expected_policies),
             policy_stop,
         )
+
+    def run_test(self):
+        # Exceptions in worker threads are only printed, collect them so
+        # ln_init fails instead of reporting success.
+        thread_errors = []
+
+        def excepthook(args):
+            thread_errors.append(args.exc_value)
+            threading.__excepthook__(args)
+
+        threading.excepthook = excepthook
+
+        self.log.info("Waiting for L1 p2p network connections...")
+        self.wait_for_tanks_connected()
+
+        mining_tank = self._select_miner()
+        miner = self.ensure_miner(mining_tank)
+        miner_addr = miner.getnewaddress()
+
+        def gen(n):
+            mining_tank.rpc_timeout = 6000
+            return self.generatetoaddress(mining_tank, n, miner_addr, sync_fun=self.no_op)
+
+        # Run only once per network, after p2p connections so everyone is on the same chain
+        if mining_tank.getblockcount() > 0:
+            self.log.info("Chain already exists, exiting")
+            return
+
+        impls = {name: ln.impl for name, ln in self.lns.items()}
+        problems = pending_channel_problems(self.channels, impls)
+        if problems:
+            raise Exception(
+                "Channels that would be refused, move them to later blocks "
+                "(warnet import-network does):\n  " + "\n  ".join(problems)
+            )
+
+        self.log.info("Locking out of IBD...")
+        gen(1)
+
+        ln_addrs = self._fetch_ln_addresses()
+
+        self.log.info("Funding LN wallets...")
+        gen(CHANNEL_OPEN_START_HEIGHT - 4)
+        funding = plan_funding(self.channels, impls)
+        channel_openers = list(dict.fromkeys(name for name, _, _ in funding))
+        distribute_funds(miner, gen, ln_addrs, funding, self.log)
+        self._confirm_ln_balances(channel_openers)
+
+        ln_uris = self._fetch_ln_uris()
+        self._connect_ln_peers(ln_uris)
+        self._open_all_channels(ln_uris, mining_tank, gen, thread_errors)
+
+        gossip_lns = self._gossip_participating_nodes()
+        self._wait_for_channel_gossip(gossip_lns, ln_uris)
+        self._update_channel_policies(gossip_lns)
+
         if thread_errors:
             raise Exception(f"{len(thread_errors)} ln_init thread(s) failed: {thread_errors}")
         self.log.info("LN nodes have matching graph!")

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
+import importlib
 import io
 import os
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -13,7 +15,7 @@ import yaml
 from click.testing import CliRunner
 
 from resources.scenarios.ln_framework.ln import LND
-from warnet import control, deploy, graph, k8s, process
+from warnet import control, deploy, graph, k8s, ln, process
 
 
 class TestLatentBugFixes(unittest.TestCase):
@@ -326,6 +328,29 @@ class TestLatentBugFixes(unittest.TestCase):
             self.assertEqual(len(net["nodes"]), 4)
             self.assertEqual(net["fork_observer"]["configQueryInterval"], 25)
             self.assertTrue(net["caddy"]["enabled"])
+
+    def test_detect_ln_impl_from_labels_and_containers(self):
+        for impl in ("lnd", "cln", "eclair", "ldk"):
+            pod = SimpleNamespace(
+                metadata=SimpleNamespace(labels={"app.kubernetes.io/name": f"tank-0000-{impl}"}),
+                spec=SimpleNamespace(containers=[]),
+            )
+            self.assertEqual(ln.detect_ln_impl(pod), impl)
+        fallback_pod = SimpleNamespace(
+            metadata=SimpleNamespace(labels={}),
+            spec=SimpleNamespace(containers=[SimpleNamespace(name="eclair")]),
+        )
+        self.assertEqual(ln.detect_ln_impl(fallback_pod), "eclair")
+
+    def test_commander_import_has_no_cluster_side_effects(self):
+        scenarios_dir = str(Path(__file__).resolve().parent.parent / "resources" / "scenarios")
+        if scenarios_dir not in sys.path:
+            sys.path.insert(0, scenarios_dir)
+        sys.modules.pop("commander", None)
+        with patch("kubernetes.config.load_incluster_config") as mock_incluster:
+            commander = importlib.import_module("commander")
+            mock_incluster.assert_not_called()
+            self.assertEqual(commander.WARNET, {"tanks": [], "lightning": [], "channels": []})
 
 
 if __name__ == "__main__":
