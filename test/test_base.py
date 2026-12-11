@@ -51,7 +51,7 @@ class TestBase:
                 session = pexpect.spawn("warnet down", encoding="utf-8", dimensions=(60, 200))
                 session.logfile = sys.stdout
                 session.expect("Do you want to bring down the running Warnet?", timeout=30)
-                session.send("y")
+                session.sendline("y")
 
                 # Handle PVC question if asked within 5 seconds
                 outcome = session.expect(
@@ -63,7 +63,7 @@ class TestBase:
                 else:
                     if outcome == 0:
                         sleep(1)
-                        session.send("y")
+                        session.sendline("y")
                     else:
                         self.log.info("Didn't get delete PVC question, continuing...")
                     session.expect("Warnet teardown process completed", timeout=300)

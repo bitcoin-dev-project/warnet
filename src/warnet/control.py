@@ -10,8 +10,6 @@ from pathlib import Path
 from typing import Optional
 
 import click
-import inquirer
-from inquirer.themes import GreenPassion
 from kubernetes.client.models import V1Pod
 from rich import print
 from rich.console import Console
@@ -172,7 +170,6 @@ def down():
             for pvc in pvcs:
                 pvc_list.append({"namespace": namespace, "name": pvc.metadata.name})
 
-    confirmed = "confirmed"
     click.secho("Preparing to bring down the running Warnet...", fg="yellow")
 
     table = Table(title="PODS TO DESTROY", show_header=True, header_style="bold red")
@@ -183,29 +180,23 @@ def down():
     console.print(table)
     click.secho("PODS WILL BE DESTROYED FOREVER IF YOU TYPE 'y'", fg="red", bg="white")
 
-    proj_answers = inquirer.prompt(
-        [
-            inquirer.Confirm(
-                confirmed,
-                message=click.style(
-                    "Do you want to bring down the running Warnet?", fg="yellow", bold=False
-                ),
-                default=False,
-            ),
-        ]
-    )
-    if not proj_answers:
+    try:
+        confirmed = click.confirm(
+            click.style("Do you want to bring down the running Warnet?", fg="yellow"),
+            default=False,
+        )
+    except click.Abort:
         click.secho("Operation cancelled by user.", fg="yellow")
         sys.exit(0)
-    if proj_answers[confirmed]:
+    if confirmed:
         click.secho("Bringing down the warnet...", fg="yellow")
     else:
         click.secho("Operation cancelled by user", fg="yellow")
         sys.exit(0)
 
     # Prompt to also delete PVCs containing persistent data
-    pvc_answers = None
-    if len(pvc_list) > 0:
+    delete_pvcs = False
+    if pvc_list:
         table = Table(
             title="Persistent Volume Claims to be destroyed",
             show_header=True,
@@ -216,22 +207,16 @@ def down():
         for pvc in pvc_list:
             table.add_row(pvc["namespace"], pvc["name"])
         console.print(table)
-        pvc_confirmed = "pvc_confirmed"
-        pvc_answers = inquirer.prompt(
-            [
-                inquirer.Confirm(
-                    pvc_confirmed,
-                    message=click.style(
-                        "Do you also want to delete all PVCs containing persistent node data?",
-                        fg="yellow",
-                        bold=False,
-                    ),
-                    default=False,
+        try:
+            delete_pvcs = click.confirm(
+                click.style(
+                    "Do you also want to delete all PVCs containing persistent node data?",
+                    fg="yellow",
                 ),
-            ]
-        )
-
-    delete_pvcs = pvc_answers and pvc_answers[pvc_confirmed]
+                default=False,
+            )
+        except click.Abort:
+            delete_pvcs = False
 
     with ThreadPoolExecutor(max_workers=10) as executor:
         futures = []
@@ -470,18 +455,22 @@ def _logs(pod_name: str, follow: bool, namespace: Optional[str] = None):
             print(f"Could not fetch any pods in namespace ({namespace})")
             return
 
-        q = [
-            inquirer.List(
-                name="pod",
-                message="Please choose a pod",
-                choices=pod_list,
-            )
-        ]
-        selected = inquirer.prompt(q, theme=GreenPassion())
-        if selected:
-            pod_name, namespace = selected["pod"].split(": ")
-        else:
-            return  # cancelled by user
+        table = Table(title="Available Pods", show_header=True, header_style="bold magenta")
+        table.add_column("Number", style="cyan", justify="right")
+        table.add_column("Pod", style="green")
+        for idx, entry in enumerate(pod_list, 1):
+            table.add_row(str(idx), entry)
+        console.print(table)
+
+        choices = [str(i) for i in range(1, len(pod_list) + 1)] + ["q"]
+        choice = Prompt.ask(
+            "[bold yellow]Enter the number of the pod to view logs, or 'q' to quit[/bold yellow]",
+            choices=choices,
+            show_choices=False,
+        )
+        if choice == "q":
+            return
+        pod_name, namespace = pod_list[int(choice) - 1].split(": ")
 
     try:
         pod = get_pod(pod_name, namespace=namespace)

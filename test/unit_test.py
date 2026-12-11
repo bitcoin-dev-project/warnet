@@ -304,6 +304,29 @@ class TestLatentBugFixes(unittest.TestCase):
             self.assertLess(order.index("postNetwork"), order.index("fork_observer"))
             self.assertEqual(order[-1], "postDeploy")
 
+    def test_warnet_create_interactive_prompts_without_inquirer(self):
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "networks").mkdir()
+            prev = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                # Name, 4 nodes, default version, default connections, 0 done,
+                # fork-observer yes, interval 25, logging false
+                result = runner.invoke(
+                    graph.create,
+                    input="demo\n4\n\n\n0\ny\n25\nn\n",
+                )
+            finally:
+                os.chdir(prev)
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("New network created successfully!", result.output)
+            net = yaml.safe_load((root / "networks" / "demo" / "network.yaml").read_text())
+            self.assertEqual(len(net["nodes"]), 4)
+            self.assertEqual(net["fork_observer"]["configQueryInterval"], 25)
+            self.assertTrue(net["caddy"]["enabled"])
+
 
 if __name__ == "__main__":
     unittest.main()

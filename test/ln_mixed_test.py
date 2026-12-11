@@ -209,9 +209,9 @@ class LNMixedTest(TestBase):
         session = pexpect.spawn("warnet down", encoding="utf-8", dimensions=(60, 200))
         session.logfile = sys.stdout
         session.expect("Do you want to bring down the running Warnet?", timeout=30)
-        session.send("y")
+        session.sendline("y")
         session.expect("Do you also want to delete all PVCs", timeout=5)
-        session.send("n")
+        session.sendline("n")
         session.expect("Warnet teardown process completed", timeout=300)
 
         self.log.info("Restarting...")

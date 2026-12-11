@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Optional
 
 import click
-import inquirer
 import yaml
 from rich import print
 from rich.console import Console
@@ -123,162 +122,112 @@ def custom_graph(
     )
 
 
-def inquirer_create_network(project_path: Path):
-    network_name_prompt = inquirer.prompt(
-        [
-            inquirer.Text(
-                "network_name",
-                message=click.style("Enter your network name", fg="blue", bold=True),
-                validate=lambda _, x: len(x) > 0,
-            )
-        ]
-    )
-    if not network_name_prompt:
-        click.secho("Setup cancelled by user.", fg="yellow")
-        return False
-
-    tanks = []
+def _prompt_positive_int(message: str, default: int, allow_zero: bool = False) -> int:
     while True:
-        table = Table(title="Current Network Population", show_header=True, header_style="magenta")
-        table.add_column("Version", style="cyan")
-        table.add_column("Count", style="green")
-        table.add_column("Connections", style="green")
-
-        for entry in tanks:
-            table.add_row(entry["version"], entry["count"], entry["connections"])
-
-        Console().print(table)
-
-        add_more_prompt = inquirer.prompt(
-            [
-                inquirer.List(
-                    "add_more",
-                    message=click.style("How many nodes to add? (0 = done)", fg="blue", bold=True),
-                    choices=["0", "4", "8", "12", "20", "50", "other"],
-                    default="12",
-                )
-            ]
+        value = click.prompt(
+            click.style(message, fg="blue", bold=True),
+            type=int,
+            default=default,
         )
-        if not add_more_prompt:
-            click.secho("Setup cancelled by user.", fg="yellow")
-            return False
-        if add_more_prompt["add_more"].startswith("0"):
-            break
+        if value > 0 or (allow_zero and value == 0):
+            return value
+        click.secho("Please enter a valid number.", fg="yellow")
 
-        if add_more_prompt["add_more"] == "other":
-            how_many_prompt = inquirer.prompt(
-                [
-                    inquirer.Text(
-                        "how_many",
-                        message=click.style("Enter the number of nodes", fg="blue", bold=True),
-                        validate=lambda _, x: int(x) > 0,
-                    )
-                ]
-            )
-            if not how_many_prompt:
-                click.secho("Setup cancelled by user.", fg="yellow")
-                return False
-            how_many = how_many_prompt["how_many"]
-        else:
-            how_many = add_more_prompt["add_more"]
 
-        tank_details_prompt = inquirer.prompt(
-            [
-                inquirer.List(
-                    "version",
-                    message=click.style(
-                        "Which version would you like to add to network?", fg="blue", bold=True
-                    ),
-                    choices=["other"] + SUPPORTED_TAGS,
-                    default=DEFAULT_TAG,
-                ),
-                inquirer.List(
-                    "connections",
-                    message=click.style(
-                        "How many connections would you like each of these nodes to have?",
-                        fg="blue",
-                        bold=True,
-                    ),
-                    choices=["0", "1", "2", "8", "12", "other"],
-                    default="8",
-                ),
-            ]
-        )
-        if not tank_details_prompt:
-            click.secho("Setup cancelled by user.", fg="yellow")
-            return False
-        if tank_details_prompt["version"] == "other":
-            custom_version_prompt = inquirer.prompt(
-                [
-                    inquirer.Text(
-                        "version",
-                        message=click.style(
-                            "Provide dockerhub repository/image:tag", fg="blue", bold=True
-                        ),
-                        validate=lambda _, x: "/" in x and ":" in x,
-                    )
-                ]
-            )
-            if not custom_version_prompt:
-                click.secho("Setup cancelled by user.", fg="yellow")
-                return False
-            tank_details_prompt["version"] = custom_version_prompt["version"]
-
-        if tank_details_prompt["connections"] == "other":
-            how_many_conn_prompt = inquirer.prompt(
-                [
-                    inquirer.Text(
-                        "how_many_conn",
-                        message=click.style(
-                            "Enter the number of connections", fg="blue", bold=True
-                        ),
-                        validate=lambda _, x: int(x) > 0,
-                    )
-                ]
-            )
-            if not how_many_conn_prompt:
-                click.secho("Setup cancelled by user.", fg="yellow")
-                return False
-            how_many_conn = how_many_conn_prompt["how_many_conn"]
-        else:
-            how_many_conn = tank_details_prompt["connections"]
-
-        tanks.append(
-            {
-                "version": tank_details_prompt["version"],
-                "count": how_many,
-                "connections": how_many_conn,
-            }
-        )
-
-    fork_observer = click.prompt(
-        click.style(
-            "\nWould you like to enable fork-observer on the network?", fg="blue", bold=True
-        ),
-        type=bool,
-        default=True,
-    )
-    fork_observer_query_interval = 20
-    if fork_observer:
-        fork_observer_query_interval = click.prompt(
+def _prompt_version() -> str:
+    click.echo(f"Supported tags: {', '.join(SUPPORTED_TAGS)}")
+    while True:
+        version = click.prompt(
             click.style(
-                "\nHow often would you like fork-observer to query node status (seconds)?",
+                "Which version would you like to add to network? (tag or repo/image:tag)",
                 fg="blue",
                 bold=True,
             ),
-            type=int,
-            default=20,
+            default=DEFAULT_TAG,
+        ).strip()
+        if version in SUPPORTED_TAGS or ("/" in version and ":" in version):
+            return version
+        click.secho(
+            "Enter one of the supported tags or a custom dockerhub repository/image:tag.",
+            fg="yellow",
         )
 
-    logging = click.prompt(
-        click.style(
-            "\nWould you like to enable grafana logging on the network?", fg="blue", bold=True
-        ),
-        type=bool,
-        default=False,
-    )
+
+def inquirer_create_network(project_path: Path):
+    try:
+        network_name = ""
+        while not network_name:
+            network_name = click.prompt(
+                click.style("Enter your network name", fg="blue", bold=True)
+            ).strip()
+
+        tanks = []
+        while True:
+            table = Table(
+                title="Current Network Population", show_header=True, header_style="magenta"
+            )
+            table.add_column("Version", style="cyan")
+            table.add_column("Count", style="green")
+            table.add_column("Connections", style="green")
+
+            for entry in tanks:
+                table.add_row(entry["version"], str(entry["count"]), str(entry["connections"]))
+
+            Console().print(table)
+
+            how_many = _prompt_positive_int(
+                "How many nodes to add? (0 = done)", default=12, allow_zero=True
+            )
+            if how_many == 0:
+                break
+
+            version = _prompt_version()
+            how_many_conn = _prompt_positive_int(
+                "How many connections would you like each of these nodes to have?",
+                default=8,
+                allow_zero=True,
+            )
+
+            tanks.append(
+                {
+                    "version": version,
+                    "count": str(how_many),
+                    "connections": str(how_many_conn),
+                }
+            )
+
+        fork_observer = click.prompt(
+            click.style(
+                "\nWould you like to enable fork-observer on the network?", fg="blue", bold=True
+            ),
+            type=bool,
+            default=True,
+        )
+        fork_observer_query_interval = 20
+        if fork_observer:
+            fork_observer_query_interval = click.prompt(
+                click.style(
+                    "\nHow often would you like fork-observer to query node status (seconds)?",
+                    fg="blue",
+                    bold=True,
+                ),
+                type=int,
+                default=20,
+            )
+
+        logging = click.prompt(
+            click.style(
+                "\nWould you like to enable grafana logging on the network?", fg="blue", bold=True
+            ),
+            type=bool,
+            default=False,
+        )
+    except click.Abort:
+        click.secho("Setup cancelled by user.", fg="yellow")
+        return False
+
     caddy = fork_observer | logging
-    custom_network_path = project_path / "networks" / network_name_prompt["network_name"]
+    custom_network_path = project_path / "networks" / network_name
     click.secho("\nGenerating custom network...", fg="yellow", bold=True)
     custom_graph(
         tanks,

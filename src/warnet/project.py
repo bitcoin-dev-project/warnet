@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import click
-import inquirer
+from rich.prompt import Prompt
 
 from .constants import (
     HELM_BINARY_NAME,
@@ -186,24 +186,20 @@ def setup():
                 return False, ""
         except FileNotFoundError:
             print()
-            kubectl_answer = inquirer.prompt(
-                [
-                    inquirer.Confirm(
-                        "install_kubectl",
-                        message=click.style(
-                            "Would you like Warnet to install Kubectl into your virtual environment?",
-                            fg="blue",
-                            bold=True,
-                        ),
-                        default=True,
+            try:
+                install = click.confirm(
+                    click.style(
+                        "Would you like Warnet to install Kubectl into your virtual environment?",
+                        fg="blue",
+                        bold=True,
                     ),
-                ]
-            )
-            if kubectl_answer is None:
+                    default=True,
+                )
+            except click.Abort:
                 msg = "Setup cancelled by user."
                 click.secho(msg, fg="yellow")
                 return False, msg
-            if kubectl_answer["install_kubectl"]:
+            if install:
                 click.secho("    Installing Kubectl...", fg="yellow", bold=True)
                 install_kubectl_rootlessly_to_venv()
                 return is_kubectl_installed_and_offer_if_not()
@@ -224,24 +220,20 @@ def setup():
 
         except FileNotFoundError:
             print()
-            helm_answer = inquirer.prompt(
-                [
-                    inquirer.Confirm(
-                        "install_helm",
-                        message=click.style(
-                            "Would you like Warnet to install Helm into your virtual environment?",
-                            fg="blue",
-                            bold=True,
-                        ),
-                        default=True,
+            try:
+                install = click.confirm(
+                    click.style(
+                        "Would you like Warnet to install Helm into your virtual environment?",
+                        fg="blue",
+                        bold=True,
                     ),
-                ]
-            )
-            if helm_answer is None:
+                    default=True,
+                )
+            except click.Abort:
                 msg = "Setup cancelled by user."
                 click.secho(msg, fg="yellow")
                 return False, msg
-            if helm_answer["install_helm"]:
+            if install:
                 click.secho("    Installing Helm...", fg="yellow", bold=True)
                 install_helm_rootlessly_to_venv()
                 return is_helm_installed_and_offer_if_not()
@@ -327,38 +319,40 @@ def setup():
     print("")
 
     try:
-        questions = [
-            inquirer.List(
-                "platform",
-                message=click.style("Which platform would you like to use?", fg="blue", bold=True),
-                choices=[
-                    "Minikube",
-                    "Docker Desktop",
-                    "No Backend (Interacting with remote cluster, see `warnet auth --help`)",
-                ],
-            )
+        platforms = [
+            "Minikube",
+            "Docker Desktop",
+            "No Backend (Interacting with remote cluster, see `warnet auth --help`)",
         ]
-        answers = inquirer.prompt(questions)
-
-        check_results: list[ToolStatus] = []
-        if answers:
-            check_results.append(check_installation(kubectl_info))
-            check_results.append(check_installation(helm_info))
-            if answers["platform"] == "Docker Desktop":
-                check_results.append(check_installation(docker_info))
-                check_results.append(check_installation(docker_desktop_info))
-                check_results.append(check_installation(docker_running_info))
-                check_results.append(check_installation(docker_desktop_kube_running))
-            elif answers["platform"] == "Minikube":
-                check_results.append(check_installation(docker_info))
-                check_results.append(check_installation(docker_running_info))
-                check_results.append(check_installation(minikube_info))
-                if is_platform_darwin():
-                    check_results.append(check_installation(minikube_version_info))
-                check_results.append(check_installation(minikube_running_info))
-        else:
+        click.secho("Which platform would you like to use?", fg="blue", bold=True)
+        for idx, label in enumerate(platforms, 1):
+            click.echo(f"  {idx}. {label}")
+        try:
+            choice = Prompt.ask(
+                "Select a platform",
+                choices=[str(i) for i in range(1, len(platforms) + 1)],
+                default="1",
+            )
+        except (KeyboardInterrupt, EOFError):
             click.secho("Please re-run setup.", fg="yellow")
             sys.exit(1)
+
+        selected_platform = platforms[int(choice) - 1]
+        check_results: list[ToolStatus] = []
+        check_results.append(check_installation(kubectl_info))
+        check_results.append(check_installation(helm_info))
+        if selected_platform == "Docker Desktop":
+            check_results.append(check_installation(docker_info))
+            check_results.append(check_installation(docker_desktop_info))
+            check_results.append(check_installation(docker_running_info))
+            check_results.append(check_installation(docker_desktop_kube_running))
+        elif selected_platform == "Minikube":
+            check_results.append(check_installation(docker_info))
+            check_results.append(check_installation(docker_running_info))
+            check_results.append(check_installation(minikube_info))
+            if is_platform_darwin():
+                check_results.append(check_installation(minikube_version_info))
+            check_results.append(check_installation(minikube_running_info))
 
         if ToolStatus.Unsatisfied in check_results:
             click.secho(
