@@ -2,15 +2,19 @@ import click
 
 from .admin import admin
 from .bitcoin import bitcoin
-from .control import down, logs, run, snapshot, stop
+from .control import down
 from .dashboard import dashboard, host
 from .deploy import deploy
-from .graph import create, import_network
+from .graph import create
 from .image import image
 from .ln import ln
+from .ln_import import import_network
+from .logs import logs
 from .namespaces import namespaces
 from .plan import plan
 from .project import init, new, setup
+from .scenarios import run, stop
+from .snapshot import snapshot
 from .status import status
 from .top import top
 from .users import auth
