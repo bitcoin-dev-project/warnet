@@ -15,7 +15,7 @@ from test_framework.p2p import MESSAGEMAP
 from urllib3.exceptions import MaxRetryError
 
 from .constants import BITCOINCORE_CONTAINER
-from .k8s import get_default_namespace_or, get_mission, pod_log
+from .k8s import get_default_namespace_or, get_mission, get_static_client, pod_log
 from .process import run_command, run_command_bytes
 
 
@@ -116,9 +116,10 @@ def debug_log(tank: str, namespace: Optional[str]):
     Fetch the Bitcoin Core debug log from <tank pod name>
     """
     namespace = get_default_namespace_or(namespace)
-    cmd = f"kubectl logs {tank} --namespace {namespace}"
     try:
-        print(run_command(cmd))
+        stream = pod_log(tank, BITCOINCORE_CONTAINER, namespace=namespace)
+        for line in stream:
+            click.echo(line.decode("utf-8", errors="replace").rstrip())
     except Exception as e:
         print(f"{e}")
 
@@ -146,18 +147,16 @@ def grep_logs(pattern: str, show_k8s_timestamps: bool, no_sort: bool):
             longest_namespace_len = len(tank.metadata.namespace)
 
         pod_name = tank.metadata.name
-        logs = pod_log(pod_name, BITCOINCORE_CONTAINER)
-
-        if logs is not False:
-            try:
-                for line in logs:
-                    log_entry = line.decode("utf-8").rstrip()
-                    if re.search(pattern, log_entry):
-                        matching_logs.append((log_entry, tank.metadata.namespace, pod_name))
-            except Exception as e:
-                print(e)
-            except KeyboardInterrupt:
-                print("Interrupted streaming log!")
+        try:
+            logs = pod_log(pod_name, BITCOINCORE_CONTAINER, namespace=tank.metadata.namespace)
+            for line in logs:
+                log_entry = line.decode("utf-8").rstrip()
+                if re.search(pattern, log_entry):
+                    matching_logs.append((log_entry, tank.metadata.namespace, pod_name))
+        except Exception as e:
+            print(e)
+        except KeyboardInterrupt:
+            print("Interrupted streaming log!")
 
     # Sort logs if needed
     if not no_sort:
@@ -264,16 +263,17 @@ def get_messages(tank_a: str, tank_b: str, chain: str, namespace_a: str, namespa
     subdir = "" if chain == "main" else f"{chain}/"
     base_dir = f"/root/.bitcoin/{subdir}message_capture"
 
-    # Try to resolve tank_b to IPs via kubectl; fall back to tank_b directly on failure.
+    # Try to resolve tank_b to IPs via Kubernetes API; fall back to tank_b directly on failure.
+    sclient = get_static_client()
     try:
-        cmd = f"kubectl get pod {tank_b} -o jsonpath='{{.status.podIP}}' --namespace {namespace_b}"
-        tank_b_ip = run_command(cmd).strip()
+        pod_b = sclient.read_namespaced_pod(name=tank_b, namespace=namespace_b)
+        tank_b_ip = pod_b.status.pod_ip or ""
     except Exception:
         tank_b_ip = ""
 
     try:
-        cmd = f"kubectl get service {tank_b} -o jsonpath='{{.spec.clusterIP}}' --namespace {namespace_b}"
-        tank_b_service_ip = run_command(cmd).strip()
+        svc_b = sclient.read_namespaced_service(name=tank_b, namespace=namespace_b)
+        tank_b_service_ip = svc_b.spec.cluster_ip or ""
     except Exception:
         tank_b_service_ip = ""
 

@@ -44,7 +44,7 @@ from .k8s import (
     wait_for_pod,
     write_file_to_container,
 )
-from .process import run_command, stream_command
+from .process import run_command
 
 console = Console()
 
@@ -106,11 +106,11 @@ def stop_scenario(scenario_name):
     """Stop a single scenario using Helm"""
     # Stop the pod immediately (faster than uninstalling)
     namespace = get_default_namespace()
-    cmd = f"kubectl --namespace {namespace} delete pod {scenario_name} --grace-period=0 --force"
-    if stream_command(cmd):
+    try:
+        delete_pod(scenario_name, namespace=namespace, grace_period_seconds=0)
         console.print(f"[bold green]Successfully stopped scenario: {scenario_name}[/bold green]")
-    else:
-        console.print(f"[bold red]Failed to stop scenario: {scenario_name}[/bold red]")
+    except Exception as e:
+        console.print(f"[bold red]Failed to stop scenario {scenario_name}: {e}[/bold red]")
 
     # Then uninstall via helm (non-blocking)
     subprocess.Popen(
