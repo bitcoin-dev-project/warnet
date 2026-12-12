@@ -59,92 +59,109 @@ PSBT_SIGNET_BLOCK = (
 )
 
 NAMESPACE = None
-pods = client.V1PodList(items=[])
-cmaps = client.V1ConfigMapList(items=[])
+sclient = None
+WARNET = {"tanks": [], "lightning": [], "channels": []}
 
-try:
-    # Get the in-cluster k8s client to determine what we have access to
-    config.load_incluster_config()
-    sclient = client.CoreV1Api()
 
-    # Figure out what namespace we are in
-    with open("/var/run/secrets/kubernetes.io/serviceaccount/namespace") as f:
-        NAMESPACE = f.read().strip()
+def _build_ln_node(k8s_client, pod, pod_ip: str) -> LNNode:
+    app_name = (pod.metadata.labels or {}).get("app.kubernetes.io/name", "")
+    if "lnd" in app_name:
+        return LND(
+            pod.metadata.name,
+            pod.metadata.namespace,
+            pod_ip,
+            get_admin_macaroon(k8s_client, pod),
+        )
+    if "cln" in app_name:
+        return CLN(pod.metadata.name, pod.metadata.namespace, pod_ip, k8s_client)
+    if "eclair" in app_name:
+        return ECLAIR(pod.metadata.name, pod.metadata.namespace, pod_ip)
+    if "ldk" in app_name:
+        return LDK(pod.metadata.name, pod.metadata.namespace, pod_ip, k8s_client)
+    raise ValueError(f"Unknown lightning implementation for pod {pod.metadata.name}: {app_name}")
+
+
+def discover_cluster() -> dict:
+    """Discover warnet pods and channel configmaps from the in-cluster Kubernetes API."""
+    global NAMESPACE, sclient, WARNET
+    pods = client.V1PodList(items=[])
+    cmaps = client.V1ConfigMapList(items=[])
+    warnet: dict = {"tanks": [], "lightning": [], "channels": []}
 
     try:
-        # An admin with cluster access can list everything.
-        # A wargames player with namespaced access will get a FORBIDDEN error here
-        pods = sclient.list_pod_for_all_namespaces()
-        cmaps = sclient.list_config_map_for_all_namespaces()
+        config.load_incluster_config()
+        sclient = client.CoreV1Api()
+        with open("/var/run/secrets/kubernetes.io/serviceaccount/namespace") as f:
+            NAMESPACE = f.read().strip()
+
+        try:
+            # An admin with cluster access can list everything.
+            # A wargames player with namespaced access will get a FORBIDDEN error here.
+            pods = sclient.list_pod_for_all_namespaces()
+            cmaps = sclient.list_config_map_for_all_namespaces()
+        except Exception:
+            pods = sclient.list_namespaced_pod(namespace=NAMESPACE)
+            cmaps = sclient.list_namespaced_config_map(namespace=NAMESPACE)
     except Exception:
-        # Just get whatever we have access to in this namespace only
-        pods = sclient.list_namespaced_pod(namespace=NAMESPACE)
-        cmaps = sclient.list_namespaced_config_map(namespace=NAMESPACE)
-except Exception:
-    # If there is no cluster config, the user might just be
-    # running the scenario file locally with --help
-    pass
+        # Outside a cluster (e.g. running a scenario locally with --help).
+        WARNET = warnet
+        return WARNET
 
-WARNET = {"tanks": [], "lightning": [], "channels": []}
-for pod in pods.items:
-    if "mission" not in pod.metadata.labels:
-        continue
+    for pod in pods.items:
+        labels = pod.metadata.labels or {}
+        mission = labels.get("mission")
+        if mission not in ("tank", "lightning"):
+            continue
 
-    pod_ip = pod.status.pod_ip
-    while pod_ip is None:
-        sleep(5)
-        pod = sclient.read_namespaced_pod(pod.metadata.name, pod.metadata.namespace)
         pod_ip = pod.status.pod_ip
-    if pod.metadata.labels["mission"] == "tank":
-        WARNET["tanks"].append(
-            {
-                "tank": pod.metadata.name,
-                "namespace": pod.metadata.namespace,
-                "chain": pod.metadata.labels["chain"],
-                "p2pport": int(pod.metadata.labels["P2PPort"]),
-                "rpc_host": pod_ip,
-                "rpc_port": int(pod.metadata.labels["RPCPort"]),
-                "rpc_user": "user",
-                "rpc_password": pod.metadata.labels["rpcpassword"],
-                "init_peers": int(pod.metadata.annotations["init_peers"]),
-                "addconnection_peers": json.loads(pod.metadata.annotations["addconnection_peers"]),
-            }
-        )
+        while pod_ip is None:
+            sleep(5)
+            pod = sclient.read_namespaced_pod(pod.metadata.name, pod.metadata.namespace)
+            pod_ip = pod.status.pod_ip
 
-    if pod.metadata.labels["mission"] == "lightning":
-        if "lnd" in pod.metadata.labels["app.kubernetes.io/name"]:
-            lnnode = LND(
-                pod.metadata.name,
-                pod.metadata.namespace,
-                pod_ip,
-                get_admin_macaroon(sclient, pod),
+        if mission == "tank":
+            warnet["tanks"].append(
+                {
+                    "tank": pod.metadata.name,
+                    "namespace": pod.metadata.namespace,
+                    "chain": labels["chain"],
+                    "p2pport": int(labels["P2PPort"]),
+                    "rpc_host": pod_ip,
+                    "rpc_port": int(labels["RPCPort"]),
+                    "rpc_user": "user",
+                    "rpc_password": labels["rpcpassword"],
+                    "init_peers": int(pod.metadata.annotations["init_peers"]),
+                    "addconnection_peers": json.loads(
+                        pod.metadata.annotations["addconnection_peers"]
+                    ),
+                }
             )
-        if "cln" in pod.metadata.labels["app.kubernetes.io/name"]:
-            lnnode = CLN(pod.metadata.name, pod.metadata.namespace, pod.status.pod_ip, sclient)
-        if "eclair" in pod.metadata.labels["app.kubernetes.io/name"]:
-            lnnode = ECLAIR(pod.metadata.name, pod.metadata.namespace, pod.status.pod_ip)
-        if "ldk" in pod.metadata.labels["app.kubernetes.io/name"]:
-            lnnode = LDK(pod.metadata.name, pod.metadata.namespace, pod.status.pod_ip, sclient)
-        assert lnnode
-        WARNET["lightning"].append(lnnode)
+        elif mission == "lightning":
+            warnet["lightning"].append(_build_ln_node(sclient, pod, pod_ip))
 
-for cm in cmaps.items:
-    if not cm.metadata.labels or "channels" not in cm.metadata.labels:
-        continue
-    channel_jsons = json.loads(cm.data["channels"])
-    for channel_json in channel_jsons:
-        channel_json["source"] = cm.data["source"]
-        WARNET["channels"].append(channel_json)
+    for cm in cmaps.items:
+        if not cm.metadata.labels or "channels" not in cm.metadata.labels:
+            continue
+        for channel_json in json.loads(cm.data["channels"]):
+            channel_json["source"] = cm.data["source"]
+            warnet["channels"].append(channel_json)
+
+    WARNET = warnet
+    return WARNET
 
 
-# Ensure that all RPC calls are made with brand new http connections
-def auth_proxy_request(self, method, path, postdata):
-    self._set_conn()  # creates new http client connection
-    return self.oldrequest(method, path, postdata)
+def _patch_auth_proxy() -> None:
+    """Ensure every RPC call uses a fresh HTTP connection."""
+    if getattr(AuthServiceProxy, "_warnet_patched", False):
+        return
+    old_request = AuthServiceProxy._request
 
+    def auth_proxy_request(self, method, path, postdata):
+        self._set_conn()
+        return old_request(self, method, path, postdata)
 
-AuthServiceProxy.oldrequest = AuthServiceProxy._request
-AuthServiceProxy._request = auth_proxy_request
+    AuthServiceProxy._request = auth_proxy_request
+    AuthServiceProxy._warnet_patched = True
 
 
 # Create a custom formatter
@@ -239,6 +256,8 @@ class Commander(BitcoinTestFramework):
 
     def setup(self):
         signal.signal(signal.SIGTERM, self.handle_sigterm)
+        _patch_auth_proxy()
+        discover_cluster()
 
         # hacked from _start_logging()
         # Scenarios will log plain messages to stdout only, which will can redirected by warnet
@@ -349,34 +368,22 @@ class Commander(BitcoinTestFramework):
             help_parser.print_help()
             sys.exit(0)
 
-        previous_releases_path = ""
         parser = argparse.ArgumentParser(usage="%(prog)s [options]")
-        parser.add_argument(
-            "--nocleanup",
-            dest="nocleanup",
-            default=False,
-            action="store_true",
-            help="Leave bitcoinds and test.* datadir on exit or error",
-        )
-        parser.add_argument(
-            "--nosandbox",
-            dest="nosandbox",
-            default=False,
-            action="store_true",
-            help="Don't use the syscall sandbox",
-        )
-        parser.add_argument(
-            "--noshutdown",
-            dest="noshutdown",
-            default=False,
-            action="store_true",
-            help="Don't stop bitcoinds after the test execution",
-        )
-        parser.add_argument(
-            "--cachedir",
-            dest="cachedir",
-            default=None,
-            help="Directory for caching pregenerated datadirs (default: %(default)s)",
+        # Attributes required by BitcoinTestFramework internals but unused in Warnet
+        parser.set_defaults(
+            nocleanup=False,
+            nosandbox=False,
+            noshutdown=False,
+            cachedir=None,
+            port_seed=0,
+            prev_releases=None,
+            coveragedir=None,
+            configfile=None,
+            pdbonfailure=False,
+            usecli=False,
+            perf=False,
+            valgrind=False,
+            test_methods=None,
         )
         parser.add_argument(
             "--tmpdir", dest="tmpdir", default=None, help="Root directory for datadirs"
@@ -386,7 +393,7 @@ class Commander(BitcoinTestFramework):
             "--loglevel",
             dest="loglevel",
             default="DEBUG",
-            help="log events at this level and higher to the console. Can be set to DEBUG, INFO, WARNING, ERROR or CRITICAL. Passing --loglevel DEBUG will output all logs to console. Note that logs at all levels are always written to the test_framework.log file in the temporary test directory.",
+            help="log events at this level and higher to the console.",
         )
         parser.add_argument(
             "--tracerpc",
@@ -394,59 +401,6 @@ class Commander(BitcoinTestFramework):
             default=False,
             action="store_true",
             help="Print out all RPC calls as they are made",
-        )
-        parser.add_argument(
-            "--portseed",
-            dest="port_seed",
-            default=0,
-            help="The seed to use for assigning port numbers (default: current process id)",
-        )
-        parser.add_argument(
-            "--previous-releases",
-            dest="prev_releases",
-            default=None,
-            action="store_true",
-            help="Force test of previous releases (default: %(default)s)",
-        )
-        parser.add_argument(
-            "--coveragedir",
-            dest="coveragedir",
-            default=None,
-            help="Write tested RPC commands into this directory",
-        )
-        parser.add_argument(
-            "--configfile",
-            dest="configfile",
-            default=None,
-            help="Location of the test framework config file (default: %(default)s)",
-        )
-        parser.add_argument(
-            "--pdbonfailure",
-            dest="pdbonfailure",
-            default=False,
-            action="store_true",
-            help="Attach a python debugger if test fails",
-        )
-        parser.add_argument(
-            "--usecli",
-            dest="usecli",
-            default=False,
-            action="store_true",
-            help="use bitcoin-cli instead of RPC for all commands",
-        )
-        parser.add_argument(
-            "--perf",
-            dest="perf",
-            default=False,
-            action="store_true",
-            help="profile running nodes with perf for the duration of the test",
-        )
-        parser.add_argument(
-            "--valgrind",
-            dest="valgrind",
-            default=False,
-            action="store_true",
-            help="run nodes under the valgrind memory error detector: expect at least a ~10x slowdown. valgrind 3.14 or later required.",
         )
         parser.add_argument(
             "--randomseed",
@@ -473,25 +427,15 @@ class Commander(BitcoinTestFramework):
             action="store_true",
             help="use BIP324 v2 connections between all nodes by default",
         )
-        parser.add_argument(
-            "--test_methods",
-            dest="test_methods",
-            nargs="*",
-            help="Run specified test methods sequentially instead of the full test. Use only for methods that do not depend on any context set up in run_test or other methods.",
-        )
 
         self.add_options(parser)
         # Running TestShell in a Jupyter notebook causes an additional -f argument
-        # To keep TestShell from failing with an "unrecognized argument" error, we add a dummy "-f" argument
-        # source: https://stackoverflow.com/questions/48796169/how-to-fix-ipykernel-launcher-py-error-unrecognized-arguments-in-jupyter/56349168#56349168
         parser.add_argument("-f", "--fff", help="a dummy argument to fool ipython", default="1")
         self.options = parser.parse_args()
         if self.options.timeout_factor == 0:
             self.options.timeout_factor = 999
-        self.options.timeout_factor = self.options.timeout_factor or (
-            4 if self.options.valgrind else 1
-        )
-        self.options.previous_releases_path = previous_releases_path
+        self.options.timeout_factor = self.options.timeout_factor or 1
+        self.options.previous_releases_path = ""
         config = configparser.ConfigParser()
         if self.options.configfile is not None:
             with open(self.options.configfile) as f:

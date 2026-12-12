@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 
+import importlib
 import io
 import os
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -13,7 +15,7 @@ import yaml
 from click.testing import CliRunner
 
 from resources.scenarios.ln_framework.ln import LND
-from warnet import control, deploy, graph, k8s, process
+from warnet import control, deploy, graph, k8s, ln, process
 
 
 class TestLatentBugFixes(unittest.TestCase):
@@ -303,6 +305,83 @@ class TestLatentBugFixes(unittest.TestCase):
             self.assertLess(order.index("network"), order.index("postNetwork"))
             self.assertLess(order.index("postNetwork"), order.index("fork_observer"))
             self.assertEqual(order[-1], "postDeploy")
+
+    def test_warnet_create_interactive_prompts_without_inquirer(self):
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "networks").mkdir()
+            prev = os.getcwd()
+            os.chdir(tmpdir)
+            try:
+                # Name, 4 nodes, default version, default connections, 0 done,
+                # fork-observer yes, interval 25, logging false
+                result = runner.invoke(
+                    graph.create,
+                    input="demo\n4\n\n\n0\ny\n25\nn\n",
+                )
+            finally:
+                os.chdir(prev)
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("New network created successfully!", result.output)
+            net = yaml.safe_load((root / "networks" / "demo" / "network.yaml").read_text())
+            self.assertEqual(len(net["nodes"]), 4)
+            self.assertEqual(net["fork_observer"]["configQueryInterval"], 25)
+            self.assertTrue(net["caddy"]["enabled"])
+
+    def test_detect_ln_impl_from_labels_and_containers(self):
+        for impl in ("lnd", "cln", "eclair", "ldk"):
+            pod = SimpleNamespace(
+                metadata=SimpleNamespace(labels={"app.kubernetes.io/name": f"tank-0000-{impl}"}),
+                spec=SimpleNamespace(containers=[]),
+            )
+            self.assertEqual(ln.detect_ln_impl(pod), impl)
+        fallback_pod = SimpleNamespace(
+            metadata=SimpleNamespace(labels={}),
+            spec=SimpleNamespace(containers=[SimpleNamespace(name="eclair")]),
+        )
+        self.assertEqual(ln.detect_ln_impl(fallback_pod), "eclair")
+
+    def test_commander_import_has_no_cluster_side_effects(self):
+        scenarios_dir = str(Path(__file__).resolve().parent.parent / "resources" / "scenarios")
+        if scenarios_dir not in sys.path:
+            sys.path.insert(0, scenarios_dir)
+        sys.modules.pop("commander", None)
+        with patch("kubernetes.config.load_incluster_config") as mock_incluster:
+            commander = importlib.import_module("commander")
+            mock_incluster.assert_not_called()
+            self.assertEqual(commander.WARNET, {"tanks": [], "lightning": [], "channels": []})
+
+    def test_discover_cluster_skips_terminating_commander_pod_without_ip(self):
+        scenarios_dir = str(Path(__file__).resolve().parent.parent / "resources" / "scenarios")
+        if scenarios_dir not in sys.path:
+            sys.path.insert(0, scenarios_dir)
+        commander = importlib.import_module("commander")
+
+        terminating_commander = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="commander-old", namespace="test-ns", labels={"mission": "commander"}
+            ),
+            status=SimpleNamespace(pod_ip=None),
+        )
+        fake_client = MagicMock()
+        fake_client.list_pod_for_all_namespaces.return_value = SimpleNamespace(
+            items=[terminating_commander]
+        )
+        fake_client.list_config_map_for_all_namespaces.return_value = SimpleNamespace(items=[])
+        fake_client.read_namespaced_pod.side_effect = RuntimeError("404 pod deleted")
+
+        with (
+            patch("kubernetes.config.load_incluster_config"),
+            patch("kubernetes.client.CoreV1Api", return_value=fake_client),
+            patch("builtins.open", return_value=io.StringIO("test-ns\n")),
+            patch.object(commander, "sleep") as mock_sleep,
+        ):
+            result = commander.discover_cluster()
+
+        mock_sleep.assert_not_called()
+        fake_client.read_namespaced_pod.assert_not_called()
+        self.assertEqual(result, {"tanks": [], "lightning": [], "channels": []})
 
 
 if __name__ == "__main__":

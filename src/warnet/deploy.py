@@ -21,6 +21,7 @@ from .constants import (
     FORK_OBSERVER_RPC_USER,
     HELM_UPGRADE_INSTALL,
     INGRESS_HELM_COMMANDS,
+    LN_IMPLS,
     LOGGING_CRD_COMMANDS,
     LOGGING_HELM_COMMANDS,
     LOGGING_NAMESPACE,
@@ -34,7 +35,6 @@ from .constants import (
     HookValue,
     WarnetContent,
 )
-from .control import _logs, _run
 from .k8s import (
     get_default_namespace_or,
     get_mission,
@@ -42,7 +42,9 @@ from .k8s import (
     wait_for_ingress_controller,
     wait_for_pod_ready,
 )
+from .logs import _logs
 from .process import run_command, stream_command
+from .scenarios import _run
 
 HINT = "\nAre you trying to run a scenario? See `warnet run --help`"
 # PyYAML's C parser is several times faster on large network files
@@ -337,9 +339,8 @@ def init_scenarios(network: dict, defaults: dict) -> tuple[bool, list]:
     """
     needs_ln_init = False
     addconnections = []
-    supported_ln_projects = ["lnd", "cln", "eclair", "ldk"]
     for node in [*(network.get("nodes") or []), defaults or {}]:
-        for key in supported_ln_projects:
+        for key in LN_IMPLS:
             if key in node and "channels" in node[key]:
                 needs_ln_init = True
                 break

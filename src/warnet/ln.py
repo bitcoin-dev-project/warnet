@@ -3,11 +3,25 @@ from typing import Optional
 
 import click
 
+from .constants import ECLAIR_API_PASSWORD, LN_IMPLS
 from .k8s import (
     get_default_namespace_or,
     get_pod,
 )
 from .process import run_command
+
+
+def detect_ln_impl(pod) -> str:
+    """Return the Lightning implementation name ('lnd', 'cln', 'eclair', 'ldk') for a pod."""
+    app_name = (pod.metadata.labels or {}).get("app.kubernetes.io/name", "")
+    for impl in LN_IMPLS:
+        if impl in app_name:
+            return impl
+    container_names = {c.name for c in (pod.spec.containers or [])}
+    for impl in LN_IMPLS:
+        if impl in container_names:
+            return impl
+    return "lnd"
 
 
 @click.group(name="ln")
@@ -36,17 +50,15 @@ def _rpc(
     namespace = get_default_namespace_or(namespace)
     pod = get_pod(pod_name, namespace)
     chain = pod.metadata.labels["chain"]
-    ln_client = ["lncli", "--network", chain]
-    app_name = pod.metadata.labels["app.kubernetes.io/name"]
-    if "cln" in app_name:
-        ln_client = ["lightning-cli", "--network", chain]
-    elif "eclair" in app_name:
-        # Password is set by eclair.api.password in the eclair chart
-        ln_client = ["eclair-cli", "-p", "21satoshi"]
-    elif "ldk" in app_name:
-        ln_client = ["ldk-server-cli"]
+    impl = detect_ln_impl(pod)
+    clients = {
+        "lnd": ["lncli", "--network", chain],
+        "cln": ["lightning-cli", "--network", chain],
+        "eclair": ["eclair-cli", "-p", ECLAIR_API_PASSWORD],
+        "ldk": ["ldk-server-cli"],
+    }
     extra = params.split() if isinstance(params, str) else [str(p) for p in params]
-    cmd = ["kubectl", "-n", namespace, "exec", pod_name, "--", *ln_client, method, *extra]
+    cmd = ["kubectl", "-n", namespace, "exec", pod_name, "--", *clients[impl], method, *extra]
     return run_command(cmd)
 
 
@@ -63,15 +75,12 @@ def pubkey(
 
 def _pubkey(pod_name: str):
     pod = get_pod(pod_name)
-    if "ldk" in pod.metadata.labels["app.kubernetes.io/name"]:
+    impl = detect_ln_impl(pod)
+    if impl == "ldk":
         return json.loads(_rpc(pod_name, "get-node-info"))["node_id"]
-    info = _rpc(pod_name, "getinfo")
-    pubkey_key = "identity_pubkey"
-    if "cln" in pod.metadata.labels["app.kubernetes.io/name"]:
-        pubkey_key = "id"
-    if "eclair" in pod.metadata.labels["app.kubernetes.io/name"]:
-        pubkey_key = "nodeId"
-    return json.loads(info)[pubkey_key]
+    info = json.loads(_rpc(pod_name, "getinfo"))
+    pubkey_keys = {"lnd": "identity_pubkey", "cln": "id", "eclair": "nodeId"}
+    return info[pubkey_keys[impl]]
 
 
 @ln.command()
@@ -87,18 +96,12 @@ def host(
 
 def _host(pod_name: str):
     pod = get_pod(pod_name)
-    if "ldk" in pod.metadata.labels["app.kubernetes.io/name"]:
-        # Reachable by service name, like eclair
+    impl = detect_ln_impl(pod)
+    if impl in ("ldk", "eclair"):
+        # Reachable by service name
         return f"{pod.metadata.name}.{pod.metadata.namespace}"
-    info = _rpc(pod_name, "getinfo")
-    if "cln" in pod.metadata.labels["app.kubernetes.io/name"]:
-        return json.loads(info)["alias"]
-    elif "eclair" in pod.metadata.labels["app.kubernetes.io/name"]:
-        # Eclair does not announce an address, it is reachable by service name
-        return f"{pod.metadata.name}.{pod.metadata.namespace}"
-    else:
-        uris = json.loads(info)["uris"]
-        if uris and len(uris) >= 0:
-            return uris[0].split("@")[1]
-        else:
-            return ""
+    info = json.loads(_rpc(pod_name, "getinfo"))
+    if impl == "cln":
+        return info["alias"]
+    uris = info["uris"]
+    return uris[0].split("@")[1] if uris else ""
