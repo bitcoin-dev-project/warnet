@@ -352,6 +352,37 @@ class TestLatentBugFixes(unittest.TestCase):
             mock_incluster.assert_not_called()
             self.assertEqual(commander.WARNET, {"tanks": [], "lightning": [], "channels": []})
 
+    def test_discover_cluster_skips_terminating_commander_pod_without_ip(self):
+        scenarios_dir = str(Path(__file__).resolve().parent.parent / "resources" / "scenarios")
+        if scenarios_dir not in sys.path:
+            sys.path.insert(0, scenarios_dir)
+        commander = importlib.import_module("commander")
+
+        terminating_commander = SimpleNamespace(
+            metadata=SimpleNamespace(
+                name="commander-old", namespace="test-ns", labels={"mission": "commander"}
+            ),
+            status=SimpleNamespace(pod_ip=None),
+        )
+        fake_client = MagicMock()
+        fake_client.list_pod_for_all_namespaces.return_value = SimpleNamespace(
+            items=[terminating_commander]
+        )
+        fake_client.list_config_map_for_all_namespaces.return_value = SimpleNamespace(items=[])
+        fake_client.read_namespaced_pod.side_effect = RuntimeError("404 pod deleted")
+
+        with (
+            patch("kubernetes.config.load_incluster_config"),
+            patch("kubernetes.client.CoreV1Api", return_value=fake_client),
+            patch("builtins.open", return_value=io.StringIO("test-ns\n")),
+            patch.object(commander, "sleep") as mock_sleep,
+        ):
+            result = commander.discover_cluster()
+
+        mock_sleep.assert_not_called()
+        fake_client.read_namespaced_pod.assert_not_called()
+        self.assertEqual(result, {"tanks": [], "lightning": [], "channels": []})
+
 
 if __name__ == "__main__":
     unittest.main()

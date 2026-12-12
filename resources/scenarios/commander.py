@@ -109,7 +109,8 @@ def discover_cluster() -> dict:
 
     for pod in pods.items:
         labels = pod.metadata.labels or {}
-        if "mission" not in labels:
+        mission = labels.get("mission")
+        if mission not in ("tank", "lightning"):
             continue
 
         pod_ip = pod.status.pod_ip
@@ -118,7 +119,7 @@ def discover_cluster() -> dict:
             pod = sclient.read_namespaced_pod(pod.metadata.name, pod.metadata.namespace)
             pod_ip = pod.status.pod_ip
 
-        if labels["mission"] == "tank":
+        if mission == "tank":
             warnet["tanks"].append(
                 {
                     "tank": pod.metadata.name,
@@ -135,7 +136,7 @@ def discover_cluster() -> dict:
                     ),
                 }
             )
-        elif labels["mission"] == "lightning":
+        elif mission == "lightning":
             warnet["lightning"].append(_build_ln_node(sclient, pod, pod_ip))
 
     for cm in cmaps.items:
