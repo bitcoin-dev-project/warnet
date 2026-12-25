@@ -2,7 +2,14 @@ import subprocess
 
 
 def run_command(command: str) -> str:
-    result = subprocess.run(command, shell=True, capture_output=True, text=True, executable="bash")
+    result = subprocess.run(
+        command,
+        shell=True,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        executable="bash",
+    )
     if result.returncode != 0:
         raise Exception(result.stderr)
     return result.stdout
@@ -13,9 +20,9 @@ def stream_command(command: str) -> bool:
         ["bash", "-c", command],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         bufsize=1,
-        universal_newlines=True,
     )
 
     message = ""
