@@ -3,12 +3,43 @@
 import os
 import re
 from pathlib import Path
+from unittest.mock import patch
 
+from click.testing import CliRunner
 from test_base import TestBase
 
-from warnet.control import stop_scenario
+from warnet.control import run, stop_scenario
 from warnet.process import run_command
 from warnet.status import _get_deployed_scenarios as scenarios_deployed
+
+
+def test_scenario_validation():
+    runner = CliRunner()
+    with runner.isolated_filesystem():
+        scenario = Path("scenario.py")
+        args = ["--namespace", "default", str(scenario)]
+        for source, line, message in [
+            ("def main():\n    x =\n", 2, "invalid syntax"),
+            ("return 1\n", 1, "'return' outside function"),
+        ]:
+            scenario.write_text(source)
+            with (
+                patch("zipapp.create_archive") as archive,
+                patch("subprocess.run", side_effect=FileNotFoundError) as command,
+            ):
+                result = runner.invoke(run, args)
+            archive.assert_not_called()
+            command.assert_not_called()
+            assert result.exit_code == 1, result.output
+            assert f"scenario.py:{line}: {message}" in result.output, result.output
+
+        # Respect the declared encoding and never execute the scenario locally.
+        scenario.write_bytes(b"# coding: latin-1\nraise RuntimeError('caf\\xe9')\n")
+        with patch("subprocess.run", side_effect=FileNotFoundError) as command:
+            runner.invoke(run, args)
+        command.assert_called_once()
+        assert command.call_args.args[0][:3] == ["helm", "upgrade", "--install"]
+        assert not Path("__pycache__").exists()
 
 
 class ScenariosTest(TestBase):
@@ -20,6 +51,7 @@ class ScenariosTest(TestBase):
     def run_test(self):
         try:
             self.check_help()
+            test_scenario_validation()
             self.setup_network()
             self.run_and_check_miner_scenario_from_file()
             self.run_and_check_scenario_from_file()
