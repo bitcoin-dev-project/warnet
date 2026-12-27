@@ -357,8 +357,6 @@ def _run(
     admin: bool,
     namespace: Optional[str],
 ) -> str:
-    namespace = get_default_namespace_or(namespace)
-
     scenario_path = Path(scenario_file).resolve()
     scenario_dir = scenario_path.parent if not source_dir else Path(source_dir).resolve()
     scenario_name = scenario_path.stem
@@ -366,6 +364,16 @@ def _run(
     if additional_args and ("--help" in additional_args or "-h" in additional_args):
         return subprocess.run([sys.executable, scenario_path, "--help"])
 
+    # Check the entry point without executing it or writing bytecode.
+    try:
+        compile(scenario_path.read_bytes(), str(scenario_path), "exec", dont_inherit=True)
+    except SyntaxError as exc:
+        location = f"{scenario_path}:{exc.lineno}" if exc.lineno else str(scenario_path)
+        raise click.ClickException(f"{location}: {exc.msg}") from exc
+    except OSError as exc:
+        raise click.ClickException(f"Cannot read scenario {scenario_path}: {exc.strerror}") from exc
+
+    namespace = get_default_namespace_or(namespace)
     name = f"commander-{scenario_name.replace('_', '')}-{int(time.time())}"
 
     # Create in-memory buffer to store python archive instead of writing to disk
