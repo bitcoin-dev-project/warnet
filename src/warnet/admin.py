@@ -55,7 +55,7 @@ def init():
     "--token-duration",
     default=172800,
     type=int,
-    help="Duration of the token in seconds (default: 48 hours)",
+    help="Requested token lifetime in seconds (default: 48 hours). Kubernetes may grant a different lifetime.",
 )
 def create_kubeconfigs(kubeconfig_dir, token_duration):
     """Create kubeconfig files for ServiceAccounts"""
@@ -130,11 +130,10 @@ def create_kubeconfigs(kubeconfig_dir, token_duration):
             click.echo(f"    Created kubeconfig file for {name}: {kubeconfig_file}")
 
     click.echo("---")
-    click.echo(
-        f"All kubeconfig files have been created in the '{kubeconfig_dir}' directory with a duration of {token_duration} seconds."
-    )
+    click.echo(f"Kubeconfig directory: {kubeconfig_dir}")
     click.echo("Distribute these files to the respective users.")
     click.echo(
         "Users can then use by running `warnet auth <file>` or with kubectl by specifying the --kubeconfig flag or by setting the KUBECONFIG environment variable."
     )
-    click.echo(f"Note: The tokens will expire after {token_duration} seconds.")
+    click.echo(f"Requested token lifetime: {token_duration} seconds.")
+    click.echo("Kubernetes may issue tokens with a different lifetime.")
