@@ -125,6 +125,8 @@ affinity: {}
 
 collectLogs: false
 metricsExport: false
+# Append RPC metrics to the selected metrics or the exporter defaults.
+additionalMetrics: ""
 prometheusMetricsPort: 9332
 
 # These are values that are propogated to the sub-charts (i.e. lightning nodes)

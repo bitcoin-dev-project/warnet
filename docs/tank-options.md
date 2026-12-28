@@ -198,6 +198,21 @@ Default metrics (when `metricsExport: true` but no `metrics:` key) are block cou
 
 ---
 
+## `additionalMetrics`
+
+Use the same syntax as `metrics` to append measurements to the four defaults.
+If you set a nonempty `metrics` list, the exporter appends to that list instead.
+Each label must be unique across the combined list. Duplicate labels prevent the exporter from starting.
+
+```yaml
+metricsExport: true
+additionalMetrics: >
+  memused=getmemoryinfo()["locked"]["used"]
+  memfree=getmemoryinfo()["locked"]["free"]
+```
+
+---
+
 ## `prometheusMetricsPort`
 
 Port the `bitcoin-exporter` sidecar listens on. Default is `9332`.
