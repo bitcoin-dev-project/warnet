@@ -54,6 +54,7 @@ def make_counting_function(cmd, key, value):
 
 # Parse RPC queries into metrics
 commands = METRICS.split(" ")
+commands.extend(os.environ.get("ADDITIONAL_METRICS", "").split())
 for labeled_cmd in commands:
     if "=" not in labeled_cmd:
         continue

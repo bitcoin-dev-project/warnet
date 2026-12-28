@@ -101,6 +101,10 @@ spec:
         - name: METRICS
           value: {{ .Values.metrics }}
         {{- end }}
+        {{- if .Values.additionalMetrics }}
+        - name: ADDITIONAL_METRICS
+          value: {{ .Values.additionalMetrics | quote }}
+        {{- end }}
     {{- end}}
     {{- with .Values.extraContainers }}
     {{- toYaml . | nindent 4 }}

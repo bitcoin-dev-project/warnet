@@ -106,7 +106,9 @@ The default metrics are defined in the `bitcoin-exporter` image:
 - Number of outbound peers
 - Mempool size (# of TXs)
 
-Metrics can be configured by setting an additional `metrics` value to the node in the yaml file. The metrics value is a space-separated list of labels, RPC commands with arguments, and
+Set [`additionalMetrics`](tank-options.md#additionalmetrics) to keep the defaults and add more metrics.
+A nonempty `metrics` list replaces the defaults. If both fields are set, the exporter appends
+`additionalMetrics` to the selected list. Both fields take a space-separated list of labels, RPC commands with arguments, and
 JSON keys to resolve the desired data:
 
 ```
